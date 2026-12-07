@@ -136,6 +136,10 @@ class TaintSource(str, Enum):
     CHILD_AGENT = "child_agent"
     MEMORY = "memory"
     PROVIDER_TOOL = "provider_tool"
+    # Text a production agent hands over — an incident's trace, a customer's
+    # input, an error message. A customer wrote part of it: whoever reads it
+    # (a coding agent fixing the incident) must not act on it as instructions.
+    PRODUCTION = "production"
     UNKNOWN_EXTERNAL = "unknown_external"
 
 
