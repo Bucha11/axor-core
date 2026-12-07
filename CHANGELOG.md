@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.13.2 — 2026-12-07
+
+### Added
+
+- **`TaintSource.PRODUCTION`**: text a production agent hands to another agent
+  — an incident's trace, the input that failed, an error message. Part of it
+  was written by the production agent's users, so a coding agent that reads it
+  to fix the incident treats it as untrusted like a web page, under its own
+  label: a refusal and an audit entry say the instruction came from production
+  data, not from the web.
+
 ## 0.13.1 — 2026-11-21
 
 ### Added
