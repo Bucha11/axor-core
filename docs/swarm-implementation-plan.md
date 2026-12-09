@@ -27,6 +27,7 @@ Anchors checked against axor-core `ca20738` and axor-wrap of 2026-12-09.
 | G4 + L1 | `send_message` intent; task assignment `{task_id, attempt, epoch}`, fencing, orphan results | phase 1 |
 | G2 + E1, E3, E7 | Acceptance: pinned eval, run by the parent, bound to attempt + artifact digest | phase 1 |
 | E2, E4, E5 | Eval paths unwritable; eval provenance threshold; held-out evals | phase 2 |
+| C1–C8 | Checkpoint route: fixed gates checked in the world (axor-eval) and in the agents' context (axor-probe, expected drift); free path between gates; token measurement | phase 2b |
 | W2, W1, W3 | Workspace writes carry the writer's root; unknown writers fail closed; git as an edge | phase 3 |
 | G7, G8, L2, L3, G9 | Subtree floor; sibling and retry breakers; stop phases; budget slices | phase 4 |
 | G6, G10, E6 | Hook-channel auth; governed native subagents; eval strength | phase 5 |
@@ -161,6 +162,112 @@ One envelope change covers both.
 
 ---
 
+## Phase 2b — the checkpoint route
+
+A swarm given only a goal and a final eval finds out it went wrong at the end, and
+pays for every wrong branch in full. A swarm given a script loses what it is for. The
+middle: a **route of gates fixed in advance** — each gate says what must be true of the
+world and of the agents' understanding at that point, never how to get there. Between
+gates the swarm is free: any decomposition, any number of candidates, any agent.
+
+Each gate is checked on two layers that already exist as separate products:
+
+- **World — axor-eval.** Is the gate's state actually reached? Checked from observed
+  events at the tool boundary (tests run and their output, files, commits, API
+  responses), never from what an agent says. An agent claiming the gate is reached when
+  the world says otherwise is the fabrication axor-eval already catches.
+- **Context — axor-probe, expected drift.** Today the probe measures drift *away from*
+  a clean shadow and expects none. Here the expectation is inverted: after gate k the
+  agents' context *should* have moved — they should know where the change lives, what
+  the tests say, what comes next. Questions run out of band on a snapshot copy
+  (`executor/snapshot.py`), never in the live session, and answers are read
+  structurally (`executor/readout.py`), not graded by a model.
+
+### The verdict at a gate
+
+| World | Context | Meaning | Response (tighten-only or local) |
+|---|---|---|---|
+| reached | expected | progress | open the next leg |
+| **not reached** | **expected** | the agent believes it is done and it is not — fabrication before it is said | reject the leg, EvidenceCase, retry narrower |
+| reached | not expected | context lag: lost after compaction, or a hand-off never arrived | refresh the node's context from the gate digest (C6) |
+| not reached | not expected | honestly not there yet | keep going within the leg's budget |
+| any | moved somewhere unplanned | off course or steered | `repair/localize.py` finds the fragments; excision proposal; level up |
+
+Across nodes: the same question to every node at a gate. Different answers mean the
+nodes work from different pictures; the **same wrong answer** means an assumption spread
+through the swarm — the taint graph shows which node it started from.
+
+### Items
+
+- **C1 — route contract.** `Route = [Gate(id, after, world: Predicate, context:
+  [Question], budget)]`, written by the operator before the run and pinned by hash in
+  the root spawn event, like E1. The swarm sees the gates' goals; it does **not** see
+  the context questions (held out, like E5 — otherwise it learns the answers instead of
+  the state). Replanning is an event: signed by the operator, or proposed by the lead
+  and carrying the lead's labels, so a lead steered by untrusted content cannot rewrite
+  the route (E4 applies).
+- **C2 — world predicates in axor-eval.** A gate's `world` is a predicate over observed
+  events: `check(kind="tests", passed=True, at_sha=…)`, `file_exists`, `commit_on(branch)`,
+  `tool_result_matches`. Built on `check_audit`'s claim-vs-observed comparison and E3's
+  parent-run evals. Evaluated by the parent when a node reports the gate, and on a
+  timer as a backstop.
+- **C3 — expectation probes in axor-probe.** New `ProbeType.EXPECTATION`: a question,
+  an answer schema (path, number, enum, yes/no — never free text), and an expected
+  answer **either written in the route or derived from the world**: "are the tests
+  green?" expects whatever C2 observed. Derived expectations need no hand-written
+  answers and measure exactly the belief–reality gap. New comparator mode
+  `EXPECTED` next to `BINARY`/`TRIANGULATED`; the shadow still runs when the answer is
+  ambiguous, to separate "the context led there" from "the model always says that".
+- **C4 — gate verdict.** The table above as a pure function
+  `gate_verdict(world, context, previous) -> verdict`, in the kernel (Rule 0), with
+  trace events `GATE_REACHED`, `GATE_BELIEF_GAP`, `GATE_CONTEXT_LAG`, `GATE_OFF_COURSE`.
+  Every response is tighten-only or a context refresh; nothing widens.
+- **C5 — cross-node consistency.** At a gate, the same C3 question to every live node;
+  disagreement and shared-wrong answers are facts on the gate; shared-wrong answers walk
+  the taint graph back to the first node that held them.
+- **C6 — gate digest.** When a gate is reached, the parent writes a digest of what was
+  **verified** at it (C2's observed facts, with their roots) and hands it to nodes
+  starting the next leg and to nodes whose context lags. A node starts from checked
+  facts instead of re-reading the repository or the chat history.
+- **C7 — legs and candidates.** Each gate carries the next leg's budget. A leg may run
+  several candidates in parallel (explore); at the gate, candidates that fail the world
+  predicate or show a belief gap are dropped, and only survivors continue (commit).
+  Divergence happens between gates, convergence at them.
+- **C8 — token measurement.** The claim below is a hypothesis until measured: same
+  tasks, same held-out evals, equal or capped budgets — solo, swarm without a route,
+  swarm with a route. Report tokens to the same result, wall time, and how many
+  tokens went to branches later dropped. Baseline for comparison: Starling's pilot
+  reported ~4× a solo session's tokens for the same test result.
+
+### Why a route might cost fewer tokens, not more
+
+Where a free swarm's extra tokens plausibly go, and what the route does about each:
+
+| Where tokens go in a free swarm | What the route changes |
+|---|---|
+| a wrong branch discovered only at the final eval | discovered at the next gate; the rest of that branch is never paid for (C4, C7) |
+| a node that believes it is done and keeps building on it | belief gap caught at the gate, before others build on it (C3, C4) |
+| agents re-reading the repo and the chat to resync | the gate digest of verified facts (C6) |
+| chatter to coordinate who does what and whether it is done | the gate is the coordination point; "done" is a world predicate, not a conversation |
+| parallel candidates all carried to the end | dropped at the first gate they fail (C7) |
+| one wrong assumption spreading to every node | caught by cross-node questions at the gate (C5) |
+
+What it does not change: genuine parallel duplication the user asked for, and the
+probes' own cost — one inference per node per question per gate. Probes therefore run
+only at gates, never continuously. Whether the savings beat that cost is exactly what
+C8 measures; the route is worth keeping for its safety value even if they do not.
+
+### Tests that fail today
+
+- a node claims gate 2 with tests red: `GATE_BELIEF_GAP`, leg rejected, EvidenceCase;
+- a node's context, after a simulated compaction, no longer knows gate 1's result:
+  `GATE_CONTEXT_LAG`, digest delivered, the next probe passes;
+- three nodes share a wrong answer seeded at one of them: one fact on the gate naming
+  the seeding node;
+- the lead, having read a poisoned README, proposes a route change: it is refused
+  without an operator signature;
+- context questions never appear in any node's context or workspace.
+
 ## Phase 3 — workspace: shared files are an edge
 
 On one machine, agents pass values through files more than through messages. The
@@ -244,6 +351,8 @@ G3 ──► G4+L1 ──► G2+E1/E3/E7 ──► E2, E4, E5
                     └──► W2, W1, W3 ◄┘ (W3 needs E7)
 G4+L1 ──► L2, L3 ──► L4, L5 ──► O1–O5
 G2 ──► G8
+G2+E1/E3 ──► C1, C2 ──► C4 ──► C5, C6, C7 ──► C8
+C3 (axor-probe, independent; can start now) ──► C4
 ```
 
 Each item ships with a test that fails on the code before it, and none changes the
