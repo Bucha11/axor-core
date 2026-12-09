@@ -28,8 +28,16 @@ def evaluate_message_send(
     edge_kind: str,
     *,
     peer_declared: bool = False,
+    sender_root: CausalRoot | None = None,
 ) -> GateDecision | None:
     """Sender-side gate: the message is a sink. None = pass.
+
+    - Carried labels weaker than the sender's own ledger: deny. ``root`` is
+      what the envelope claims; ``sender_root`` is what the sender's per-value
+      ledger derives for the value right now. An envelope may over-label (the
+      safe direction) but never under-label — a hand-built or stale envelope
+      must not let a tainted or sensitive value arrive clean. Checked first:
+      it is about the message's integrity, before any routing decision.
 
     - Unknown edge kind: deny (fail closed, same posture as an unclassified
       sink).
@@ -44,6 +52,14 @@ def evaluate_message_send(
       deny the send — it rides with the value and denies at the next sink
       that matters. That is carried-taint containment, not laundering.
     """
+    if sender_root is not None and not root_covers(root, sender_root):
+        return GateDecision(
+            reason=(
+                "message: envelope labels are weaker than the sender's ledger "
+                "(stripped or stale labels are denied, never delivered)"
+            ),
+            category="message_gate",
+        )
     if edge_kind not in EDGE_KINDS:
         return GateDecision(
             reason=f"message: unknown edge kind '{edge_kind}' (undeclared = denied)",
@@ -62,6 +78,15 @@ def evaluate_message_send(
             category="message_gate",
         )
     return None
+
+
+def root_covers(carried: CausalRoot, actual: CausalRoot) -> bool:
+    """True when ``carried`` is at least as tainted as ``actual``: every
+    source ``actual`` has is in ``carried``, and ``carried`` is sensitive if
+    ``actual`` is. Over-labelling covers; under-labelling does not."""
+    return actual.sources <= carried.sources and (
+        carried.sensitive or not actual.sensitive
+    )
 
 
 def fold_carried_root(root: CausalRoot | None) -> CausalRoot:

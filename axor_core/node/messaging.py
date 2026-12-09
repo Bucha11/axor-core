@@ -207,7 +207,10 @@ class InMemoryMessageBus:
             # Still traced: an attempted send over an undeclared edge is an
             # event, not a silent no-op.
             pass
-        _, level_of = self._nodes[env.from_node]
+        sender_taint, level_of = self._nodes[env.from_node]
+        # The bus holds the sender's registered engine, so the envelope's
+        # labels are checked against the sender's ledger rather than trusted
+        # from whoever built the envelope (a plain dataclass anyone can build).
         # A peer edge is "declared" when its FOREIGN end is declared in our
         # config — outbound that is the destination, inbound the origin.
         deny = evaluate_message_send(
@@ -216,6 +219,7 @@ class InMemoryMessageBus:
                 self._peer_declared(env.to_node)
                 or self._peer_declared(env.from_node)
             ),
+            sender_root=sender_taint.derive_value(env.value),
         )
         if deny is not None:
             self._emit(

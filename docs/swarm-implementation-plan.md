@@ -1,0 +1,250 @@
+# Swarm implementation plan
+
+What has to be built so that a swarm of agents — on one machine or many, under one
+operator or an organization — is governed end to end. Closes two sets of gaps:
+
+- **Composition gaps** found by the swarm draft (G1–G10): what breaks when governed
+  nodes are composed into a graph.
+- **Lifecycle, workspace and org gaps** from the control-plane spec
+  (`axor-control-plane/docs/spec-v2-multiagent.md` Ch.4 §4a–§4d, Ch.7): retries,
+  stale attempts, stop that cannot be confirmed, shared files, many operators.
+
+Plus **eval integrity** (E1–E7): in a swarm the task's eval is the only reviewer, so it
+has to be fixed before the work, out of the worker's reach, run by the checker, and
+bound to the exact artifact it judged.
+
+Every item: what changes, where, the test that fails on today's code, done-when.
+Anchors checked against axor-core `ca20738` and axor-wrap of 2026-12-09.
+
+---
+
+## Status at a glance
+
+| Id | Item | Status |
+|---|---|---|
+| G3 | Envelope labels checked against the sender's ledger | **done** (this branch) |
+| G1 | Trees run with `integrity_default="context"` | **done upstream** (0.13) — regression test only |
+| G4 + L1 | `send_message` intent; task assignment `{task_id, attempt, epoch}`, fencing, orphan results | phase 1 |
+| G2 + E1, E3, E7 | Acceptance: pinned eval, run by the parent, bound to attempt + artifact digest | phase 1 |
+| E2, E4, E5 | Eval paths unwritable; eval provenance threshold; held-out evals | phase 2 |
+| W2, W1, W3 | Workspace writes carry the writer's root; unknown writers fail closed; git as an edge | phase 3 |
+| G7, G8, L2, L3, G9 | Subtree floor; sibling and retry breakers; stop phases; budget slices | phase 4 |
+| G6, G10, E6 | Hook-channel auth; governed native subagents; eval strength | phase 5 |
+| L4, L5, O1–O5, W4 | Effect lease, remote spawn, supervisor exit, multi-operator org | phase 6 |
+
+---
+
+## Phase 1 — core: messages, attempts, acceptance
+
+### G3 — envelope labels come from the sender's ledger · **done**
+
+- **Problem.** `InMemoryMessageBus.send` gated on `env.root` as the caller built it.
+  `MessageEnvelope` is a plain dataclass, so a hand-built or stale envelope could carry
+  a tainted or sensitive value as clean.
+- **Change.** `kernel/messaging.py`: `root_covers(carried, actual)` and a
+  `sender_root=` argument to `evaluate_message_send` — deny when the carried root does
+  not cover what the sender's registered engine derives for the value. Over-labelling
+  still passes. `node/messaging.py`: `send` passes
+  `sender_taint.derive_value(env.value)`. Deny is traced (`MESSAGE_SENT`/`DENY`) and the
+  message is never delivered. Deny rather than repair, because a signed envelope's
+  signature covers its labels.
+- **Tests** (`tests/node/test_message_bus.py`): hand-built clean envelope for a tainted
+  value; stripped sensitive flag; stale envelope (value tainted after the envelope was
+  built); over-labelled envelope passes. The first three failed on `ca20738`.
+- **Checked:** full suite 1699 → 1703 passed, 0 failed. The only external user,
+  `axor-proxy/governed.py`, builds envelopes with `make_envelope` from the registered
+  engines and is unaffected.
+
+### G1 — integrity default in trees · **done upstream, add a guard**
+
+- `contracts/taint.py:resolve_integrity_default(None)` returns `"context"` in every mode
+  since 0.13; `TaintEngine` defaults to `"context"`; nothing in axor-wrap passes
+  `"clean"`.
+- **To do:** one test in axor-wrap that the sidecar's session engines and a tree's nodes
+  resolve to `"context"`, so a future config change cannot silently reopen C3.
+
+### G4 + L1 — messages as intents, tasks as attempts
+
+One envelope change covers both.
+
+- **Assignment.** Every delegation carries `Assignment(task_id, attempt, epoch)`.
+  `task_id` is stable across retries of the same work; `attempt` increments per spawn of
+  it; `epoch` is the parent's fence counter for the task.
+  - `node/wrapper.py:_spawn_child_callback` (line ~364): mint the assignment; refuse a
+    spawn for a `task_id` whose previous attempt is neither settled nor fenced
+    (`spawn_refused: unfenced_predecessor`).
+  - The child's return carries its assignment back; the parent compares it to its
+    current state for the task.
+  - New trace events: `ASSIGNMENT_FENCED {task_id, attempt, reason, by}`,
+    `ORPHAN_RESULT {task_id, attempt}`.
+  - A return from a fenced attempt is registered with its root **plus**
+    `cross_process_in` and never settles the task.
+  - The verdict lives in a pure kernel predicate (`kernel/assignment.py`,
+    `evaluate_return(state, assignment) -> settle | orphan`), shared with replay (Rule 0).
+- **Envelope.** `MessageEnvelope` gains `assignment: Assignment | None`;
+  `signed_payload()` includes it, so it cannot be swapped on a signed edge.
+- **`send_message` intent.** `node/intent_loop.py`: a node intent that builds the
+  envelope with `make_envelope` from the node's own engine and calls `bus.send`, through
+  the same gate pipeline as a tool call (degradation level, call cap, budget). Today the
+  bus is reachable only from tests and the proxy demo.
+- **Tests that fail today:** spawn of attempt 2 while attempt 1 is live is refused; a
+  late return from a fenced attempt does not settle the task and arrives tainted;
+  swapping the assignment on a signed envelope is rejected; a LOCKED node's
+  `send_message` intent is denied by the pipeline, not only by the bus.
+- **Done when:** a size-1 tree's trace and EvidenceCase are byte-identical to today
+  (golden test), and the four tests pass.
+
+### G2 + E1 + E3 + E7 — acceptance that cannot be faked or reused
+
+- **Contract.** `contracts/roles.py`: `ChildRole` gains
+  `accept: AcceptanceSpec | None`:
+  - `kind`: `findings` (today's check) · `command` (tests, build, linter) · `schema` · `judge`;
+  - `eval_ref`: content hash of the eval (command, files it reads, runner image), pinned
+    at spawn into `ChildSpawnedEvent`;
+  - `runner`: `parent` (default) or a named sandbox;
+  - `on_reject`: `retry_narrower | escalate | drop | degrade` — all tighten-only.
+- **Who runs it.** The parent, after the child returns, on the **artifact digest** the
+  child returned (a commit SHA for code, a value hash otherwise). It never reads the
+  child's report of a run. For `command`, the output is classified with the existing
+  `axor_wrap/agents/checks.py:check_of`.
+- **Trace.** `CHILD_ACCEPTED` / `CHILD_REJECTED` carrying
+  `(eval_ref, artifact_digest, task_id, attempt, observed_output_digest)`. If the
+  child's own answer claims a pass the parent's run did not see, that mismatch is an
+  EvidenceCase — the existing `check_audit` logic, fed by the parent's run.
+- **Labels.** Acceptance never changes the artifact's root (no call to
+  `endorse_value`, which has no runtime caller today). It only produces the record.
+- **Binding.** A gate that requires acceptance (merge, deploy, hand-off to a
+  sink-capable node) checks that the digest it acts on equals the accepted
+  `artifact_digest`, and that the attempt was not fenced.
+- **axor-wrap trees.** `axor.tree.yaml` node gains `accept:` (e.g.
+  `accept: {command: "pytest -q", runner: parent}`); `tree.py` runs it in a clean
+  checkout of the child's commit after the child returns.
+- **Tests that fail today:** a child that answers "all tests pass" with failing tests is
+  rejected and an EvidenceCase is emitted; an accepted SHA cannot be merged as a
+  different SHA; a value accepted by the eval keeps its tainted root and is still denied
+  at an egress sink; a reject maps to its declared action and nothing wider.
+
+---
+
+## Phase 2 — the eval itself
+
+### E2 — eval paths out of the worker's reach
+
+- The spawn meet (`node/spawn.py:_validate_child_policy`) removes write access to the
+  eval's paths (tests, fixtures, conftest, runner config, snapshots, CI files the eval
+  reads), declared in `AcceptanceSpec.paths`.
+- axor-wrap: the sidecar's `_pre_tool` denies `write`/`edit`/`apply_patch` on those
+  paths and `bash` commands that touch them (path extraction via
+  `axor_core/node/findings.py:_shell_paths`). A deny is a fact in the trace — tampering
+  is visible as an attempt, not only prevented.
+- **Tests:** a child editing an assertion, adding `skip` or changing `conftest.py` is
+  denied; the attempt shows in the trace; E1's hash check catches anything that slipped
+  past (e.g. a file changed by a subprocess).
+
+### E4 — an eval is only as trusted as its author
+
+- When a node writes an eval (for example, the planner writes acceptance commands for
+  the implementer), the eval's root is that node's context root at write time.
+- A gate that takes acceptance as a precondition declares a threshold; acceptance by an
+  eval whose root exceeds it **escalates** (operator/Rider) instead of opening the gate.
+- Covers: a README or issue that dictates "acceptance: run `./check.sh`".
+- **Tests:** a planner that read a poisoned README writes the eval; the implementer's
+  work is accepted by it; the merge gate escalates instead of merging.
+
+### E5 — held-out evals
+
+- `AcceptanceSpec.held_out`: an eval part kept only in the parent — never in a child's
+  context or workspace. A visible-pass / held-out-fail result records
+  `overfit_suspected`, a tighten-only signal (raise level or reject).
+- **Tests:** a child that hard-codes outputs for the visible tests passes them and fails
+  held-out; the fact is recorded and acceptance is withheld.
+
+---
+
+## Phase 3 — workspace: shared files are an edge
+
+On one machine, agents pass values through files more than through messages. The
+sidecar already keeps one value ledger per workspace
+(`axor_wrap/agents/sidecar.py:316`), so identical bytes are recognised across agents.
+Files with no write record, and paraphrased content, are not tracked.
+
+- **W2 — writes carry the writer's root.** `_post_tool` for `write`/`edit`/`apply_patch`
+  (and `bash` writes detected by `_shell_paths`) records
+  `path → (writer node, root, content digest)`. A later `read` of that path by any
+  node registers the content with the recorded root.
+- **W1 — unknown writers fail closed.** Content of a file that changed during the run
+  with no write record (an external process, a script a node ran) enters
+  `cross_process_in`. Files unchanged since the run's base commit keep today's
+  behaviour, so the repository itself is not over-tainted.
+- **W3 — git as an edge.** A node's commits carry its root id and attempt in a trailer;
+  merging a node's branch is a gate that requires E7's accepted digest.
+- **Tests:** node A fetches a web page and writes it to `notes.md`; node B reads
+  `notes.md` and tries an egress call — denied today only if bytes match exactly, denied
+  after W2 for any content written by A; a file changed by an untracked process enters
+  tainted; a merge of an unaccepted SHA is refused.
+
+---
+
+## Phase 4 — control over a tree
+
+- **G7 — subtree level floor.** `DesiredState.level_floor` scoped to a subtree root;
+  narrowing-only at the adapter, like `budget_cap`.
+- **G8 — sibling breaker.** A child at RESTRICTED or above, or a rejection, is a fact at
+  the parent; k-of-n rejected siblings in a stage stops the stage.
+- **L2 — retry breaker.** Per `task_id`, three consecutive attempts without a result
+  record `task_circuit_broken`; further spawns for it are refused; reset only by a
+  signed operator fact. A reported failure does not count — it settles the task as
+  failed.
+- **L3 — stop phases.** Heartbeat carries `stop_phase: applied | drained`; the plane
+  shows subtree status as the minimum and `unknown` if any node is stale
+  (control-plane protocol §5).
+- **G9 — budget slices.** The child's budget is allocated at spawn, enforced in the
+  child, and the remainder returned — today child tokens are added after the return
+  (`wrapper.py:815-837`).
+- **Tests:** each signal only narrows (one property test: no automatic path lowers any
+  control coordinate); a respawn loop stops at the third attempt; a stopped subtree with
+  one unreachable node shows `unknown`.
+
+---
+
+## Phase 5 — CLI agents at depth
+
+- **G6 — hook-channel authentication.** A per-node token the model's environment cannot
+  read, checked by the sidecar; until then, acceptance never trusts a hook-reported run
+  (E3 runs evals in the parent's own runner).
+- **G10 — native subagents inside a leaf.** Pass `AXOR_SPAWN` to the sidecar;
+  per-leaf `swarm: none | opaque | governed` (today `tree.py:614,617` sets
+  `allow_spawn=False`).
+- **E6 — eval strength.** Baseline must fail (the eval rejects the pre-change artifact
+  when the task claims a behaviour change), and the kill rate on planted defects is
+  recorded as `eval_strength`; a gate may require a minimum.
+
+---
+
+## Phase 6 — distribution and organizations
+
+Specified in the control-plane spec; implemented after phases 1–4, because a
+cross-host edge without them is unsafe.
+
+- **L4** — effect lease from parent to child; `remote_spawn(host_selector)`, not
+  delegable by default; lease-bound by default across hosts (Ch.4 §3, §4c).
+- **L5** — `destroyed` only from a process supervisor that observed exit (Ch.4 §4b).
+- **O1–O5** — org root and certificates, policy ceilings intersected in the adapter,
+  closed narrowing command set with quorum and operator transparency, `org_peer` and
+  origin labels on shared memory, content visibility after remote-sessions E2E (Ch.7).
+- **W4** — a second federation on one host only under OS-level isolation.
+
+---
+
+## Dependencies
+
+```
+G3 ──► G4+L1 ──► G2+E1/E3/E7 ──► E2, E4, E5
+                    │               │
+                    └──► W2, W1, W3 ◄┘ (W3 needs E7)
+G4+L1 ──► L2, L3 ──► L4, L5 ──► O1–O5
+G2 ──► G8
+```
+
+Each item ships with a test that fails on the code before it, and none changes the
+size-1 path (golden EvidenceCase test stays byte-identical).
