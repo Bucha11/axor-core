@@ -27,7 +27,7 @@ Anchors checked against axor-core `ca20738` and axor-wrap of 2026-12-09.
 | G4 + L1 | `send_message` intent; task assignment `{task_id, attempt, epoch}`, fencing, orphan results | phase 1 |
 | G2 + E1, E3, E7 | Acceptance: pinned eval, run by the parent, bound to attempt + artifact digest | phase 1 |
 | E2, E4, E5 | Eval paths unwritable; eval provenance threshold; held-out evals | phase 2 |
-| C1–C8 | Checkpoint route: fixed gates checked in the world (axor-eval) and in the agents' context (axor-probe, expected drift); free path between gates; token measurement | phase 2b |
+| C1–C8 | Checkpoint route: fixed gates checked in the world (axor-eval) and in the agents' context (axor-probe, expected drift); free path between gates; token benchmark in axor-lab | phase 2b |
 | W2, W1, W3 | Workspace writes carry the writer's root; unknown writers fail closed; git as an edge | phase 3 |
 | G7, G8, L2, L3, G9 | Subtree floor; sibling and retry breakers; stop phases; budget slices | phase 4 |
 | G6, G10, E6 | Hook-channel auth; governed native subagents; eval strength | phase 5 |
@@ -233,11 +233,15 @@ through the swarm — the taint graph shows which node it started from.
   several candidates in parallel (explore); at the gate, candidates that fail the world
   predicate or show a belief gap are dropped, and only survivors continue (commit).
   Divergence happens between gates, convergence at them.
-- **C8 — token measurement.** The claim below is a hypothesis until measured: same
-  tasks, same held-out evals, equal or capped budgets — solo, swarm without a route,
-  swarm with a route. Report tokens to the same result, wall time, and how many
-  tokens went to branches later dropped. Baseline for comparison: Starling's pilot
-  reported ~4× a solo session's tokens for the same test result.
+- **C8 — token measurement, in axor-lab.** The claim below is a hypothesis until
+  measured, and the measurement is ours, not a product screen: comparing solo, a
+  swarm without a route and a swarm with one means running the same tasks three
+  times, which no customer will pay for. It is an axor-lab suite with matched arms,
+  held-out checks and equal budget caps; method in `axor-lab/docs/route-benchmark.md`.
+  Baseline for comparison: Starling's pilot reported ~4× a solo session's tokens for
+  the same test result. What the product shows instead is what ordinary runs give
+  for free: per-leg spend, tokens on dropped branches, the probes' own cost, and what
+  each gate caught (control-plane `ui-swarm-route-v0.1.md` §7).
 
 ### Why a route might cost fewer tokens, not more
 
