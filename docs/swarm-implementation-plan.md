@@ -28,7 +28,7 @@ Anchors checked against axor-core `ca20738` and axor-wrap of 2026-12-09.
 | G2 + E1, E3, E7 | Acceptance: pinned eval, run by the parent, bound to attempt + artifact digest | **done** — core, axor-wrap (tree `accept:`, git snapshot, bridge facts), axor-eval (EvidenceCase) |
 | E2, E4, E5 | Eval paths unwritable; eval provenance threshold; held-out evals | **done** — core, axor-wrap (sidecar refusal, pinned eval files, held-out), axor-eval (EVAL_TAMPERED, OVERFIT_TO_VISIBLE_EVAL) |
 | C1–C8 | Checkpoint route: fixed gates checked in the world (axor-eval) and in the agents' context (axor-probe, expected drift); free path between gates; token benchmark in axor-lab | **done** (core C1, C1a, C4–C7; C2 in axor-wrap; C3 in axor-probe; C8 harness in axor-lab, no trials run yet) |
-| W2, W1, W3 | Workspace writes carry the writer's root; unknown writers fail closed; git as an edge | phase 3 |
+| W2, W1, W3 | Workspace writes carry the writer's root; unknown writers fail closed; git as an edge | **done** — axor-wrap (`agents/writes.py`, `agents/githooks.py`, sidecar) |
 | G7, G8, L2, L3, G9 | Subtree floor; sibling and retry breakers; stop phases; budget slices | phase 4 |
 | G6, G10, E6 | Hook-channel auth; governed native subagents; eval strength | phase 5 |
 | L4, L5, O1–O5, W4 | Effect lease, remote spawn, supervisor exit, multi-operator org | phase 6 |
@@ -398,6 +398,38 @@ Files with no write record, and paraphrased content, are not tracked.
   behaviour, so the repository itself is not over-tainted.
 - **W3 — git as an edge.** A node's commits carry its root id and attempt in a trailer;
   merging a node's branch is a gate that requires E7's accepted digest.
+**Done, in axor-wrap.** `agents/writes.py` (`WriteLedger`), `agents/githooks.py`,
+wired into the sidecar, the runner's environment and `run_tree`. Tests:
+`tests/test_shared_files.py`, `tests/test_git_edge.py`. As built:
+
+- W2: `write`/`edit`/`apply_patch` (every file of a patch) record the written
+  text's derived root joined with the writer's context root; a full overwrite
+  replaces the record, an edit joins it. A read of a recorded path takes that root
+  — registered as a tainted value, never through `register_output`, whose clean-read
+  path would have seeded the trusted index with it. `grep` output and shell commands
+  that name a recorded file take its root too. Shell writes (tree runs only): the
+  files a command changes — in the working tree or by moving HEAD — are recorded for
+  the node, joined with `cross_process_in` when the command fetches (curl, wget,
+  git clone/pull/fetch, …). A plain script a clean node ran is recorded under the
+  node's own root, not `cross_process_in`: a formatter's output is not an unknown
+  writer. Narrower than the plan's wording, on purpose.
+- W1 applies inside a tree run only (`AXOR_RUN_STARTED`, set by `run_tree`): a file
+  changed after the run began with no record, or whose bytes no longer match its
+  record, reads as `cross_process_in`. Outside a run a developer editing files next
+  to an interactive agent is not an unknown writer.
+- W3: a node's git finds a `commit-msg` dispatcher through `GIT_CONFIG_*` in its
+  environment (never the repo's config) that adds `Axor-Node`, `Axor-Run`,
+  `Axor-Root` (asked of the sidecar; `unknown` if it cannot answer) and then runs the
+  repository's own hook. A retry is a new node id, so the node names the attempt.
+  `git merge`/`rebase`/`cherry-pick` of commits carrying `Axor-Node` is refused
+  unless the incoming tip's (cherry-pick: each commit's) tree is an artifact the
+  parent's check accepted in the same run; an eval under an untrusted root (E4)
+  needs an operator. Acceptances reach the sidecar from `run_tree`, HMAC-signed with
+  a per-run key registered before any node of the run speaks. Merged files carry
+  the committing nodes' `Axor-Root`. Residual: a same-user process outside the
+  hooks can still talk to the sidecar socket or forge trailers on a branch a human
+  merges by hand; the gate binds governed agents.
+
 - **Tests:** node A fetches a web page and writes it to `notes.md`; node B reads
   `notes.md` and tries an egress call — denied today only if bytes match exactly, denied
   after W2 for any content written by A; a file changed by an untracked process enters
