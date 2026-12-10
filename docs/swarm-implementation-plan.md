@@ -32,6 +32,7 @@ Anchors checked against axor-core `ca20738` and axor-wrap of 2026-12-09.
 | G7, G8, L2, L3, G9 | Subtree floor; sibling and retry breakers; stop phases; budget slices | phase 4 |
 | G6, G10, E6 | Hook-channel auth; governed native subagents; eval strength | phase 5 |
 | L4, L5, O1–O5, W4 | Effect lease, remote spawn, supervisor exit, multi-operator org | phase 6 |
+| M1–M12 | Mass swarms: signed swarm spec, deterministic controllers and slots, selector commands, recycling, continuous route, lane breakers, cohorts | phase 7 |
 
 ---
 
@@ -391,6 +392,87 @@ cross-host edge without them is unsafe.
 
 ---
 
+## Phase 7 — mass swarms: spawn by code, control by selector
+
+A task with a handful of agents (phases 1–2b) is not a swarm. Hundreds to thousands
+of agents (reference: Hugging Face's PyBot, up to 1,000 agents, ~8,500 merged PRs in
+nine days, one hard rule — "a PR must beat main") need a different shape: agents are
+interchangeable, control acts on groups, and spawning is never an LLM decision.
+Product behaviour and UI: control-plane `swarm-fleet-v0.1.md`.
+
+- **M1 — swarm spec.** One signed document: lanes with replicas and focus, a versioned
+  agent template, placement pools, budgets (total and per hour), flow limits (open PRs
+  per lane and per agent), agent lifetime, route mode, probe sampling. A new spec
+  version is config and may widen; commands only narrow (protocol §3 lattice,
+  extended with `replicas`, `open_prs`, `usd_per_hour` as decrease-only keys).
+- **M2 — controllers, not lead agents.** A swarm controller (one process, a federation
+  node, no model) parents lane controllers, which hold slots. Reconcile loop: spec vs
+  heartbeats → `slot_spawn` / `slot_recycle` / `slot_fence` trace events, replayable.
+  Agents cannot spawn: `remote_spawn` stays non-delegable and local spawn is off in
+  templates by default; "more hands" is a proposal (a spec diff carrying the
+  proposer's labels) that only an operator signature applies.
+- **M3 — slots and attempts.** A slot outlives its agents: a dead, stale or expired
+  agent gets fenced, and the slot's next attempt starts (L1 fencing, L2 breaker per
+  slot). Placement over pools by free capacity; host loss → lease expiry (L4) →
+  respawn elsewhere without the plane.
+- **M4 — labels from spawn, selectors over them.** `lane`, `cohort`, `template`,
+  `host`, `slot` are written by the controller into the spawn event. Selector
+  commands are signed once and distributed by the tree (like cascade stop); each
+  agent verifies the signature and matches the selector against its own spawn labels,
+  never a self-report.
+- **M5 — command set.** Narrowing commands over selectors: scale down, pause/resume,
+  drain, stop, recycle, quarantine (no new PRs, no bus writes; reads and in-flight
+  work continue), throttle flow, halt merge queue, revert a merge. Widening only via
+  M1 spec versions.
+- **M6 — recycle instead of repair.** Agent lifetime limits (turns, hours, tokens);
+  early recycle on a sampled stale-picture answer or a lane breaker. A fresh agent
+  starts from the lane digest: verified merge facts written by the controller from
+  gate events (C6 at lane scale), never from the agent-written lane doc.
+- **M7 — continuous route.** Merge gate on every PR, on the post-rebase commit in a
+  clean checkout: invariants, tests pass and not weakened, `beats_main` on the lane's
+  deck, then review counts. Merge queue merges one at a time; post-merge failure halts
+  the queue and proposes a revert. Milestones on a held-out set run by the controller,
+  not visible to the swarm.
+- **M8 — the swarm-written deck.** Deck changes only in deck-only PRs with their own
+  gate (add-only without an operator signature); every deck item carries its author
+  and lane; periodic held-out runs flag deck/held-out divergence as likely
+  self-grading.
+- **M9 — lane and swarm breakers.** Tighten-only automatic actions with thresholds in
+  the spec: gate refusal rate, false "beats main" claims, stale-picture rate, broken
+  main, spend rate, duplicate PRs, review-pair concentration, deck divergence, dying
+  slots, no progress. Lifting is a human action.
+- **M10 — sampled probes.** Author and reviewer at each merge; k random lane agents
+  every N lane merges; shared wrong answers traced through the taint graph. Probe cost
+  reported separately.
+- **M11 — telemetry at scale.** Agents heartbeat to their lane controller; the plane
+  gets lane aggregates every T and exceptions immediately; full traces stay with the
+  operator and are pulled on demand. The controller is a tree node, not a plane
+  intermediary: it cannot forge (agents verify operator signatures) or widen (the
+  lattice is enforced at the agent). Answers the open 100+ node SSE question (spec v2
+  Ch.4) for swarms.
+- **M12 — cohorts.** A template version rolls out to a random share of a lane's slots;
+  cohorts are compared within the same lane and period (gate pass rate, false claims,
+  $ per merged PR, stale-picture rate); promote by spec version, roll back by command.
+
+**Tests that fail today:**
+
+- a lead agent's tool call that would spawn 50 agents is refused; the same request as a
+  spec proposal lands in the inbox and changes nothing until signed;
+- a command raising `replicas` is refused at the controller; a signed spec version
+  raising it spawns the slots;
+- an agent whose spawn labels say `lane=answers` ignores a signed `pause lane=safety`;
+  an agent that reports `lane=safety` about itself is still matched by its spawn label;
+- kill a host with 12 agents: their slots are fenced after lease expiry and respawn on
+  other hosts with attempt 2; the plane is unreachable throughout;
+- two PRs each pass the gate alone and break the bot together: the post-rebase gate
+  refuses the second, main never breaks;
+- a PR that edits both the deck and the code is refused by the gate;
+- a lane with 70% gate refusals over an hour stops opening PRs and raises one inbox
+  entry, not 250;
+- replay of a swarm run reproduces every `slot_*` decision from the trace.
+
+---
+
 ## Dependencies
 
 ```
@@ -401,6 +483,8 @@ G4+L1 ──► L2, L3 ──► L4, L5 ──► O1–O5
 G2 ──► G8
 G2+E1/E3 ──► C1, C2 ──► C4 ──► C5, C6, C7 ──► C8
 C3 (axor-probe, independent; can start now) ──► C4
+L1, L2, L4 ──► M2, M3 ──► M4, M5 ──► M6, M9, M11 ──► M12
+C1–C6 ──► M7, M8, M10
 ```
 
 Each item ships with a test that fails on the code before it, and none changes the
