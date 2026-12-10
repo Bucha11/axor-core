@@ -35,6 +35,10 @@ class TraceEventKind(str, Enum):
     # a return that arrived from one and therefore settled nothing.
     ASSIGNMENT_FENCED = "assignment_fenced"
     ORPHAN_RESULT = "orphan_result"
+    # Acceptance (contracts/acceptance.py): the parent's own eval of a child's
+    # artifact. Records only; labels are never changed by acceptance.
+    CHILD_ACCEPTED = "child_accepted"
+    CHILD_REJECTED = "child_rejected"
 
     # context
     CONTEXT_COMPRESSED = "context_compressed"
@@ -137,6 +141,8 @@ class ChildSpawnedEvent(TraceEvent):
     # it runs on ("codex/luna") — empty for a plain spawn on the default executor
     role: str = ""
     executor_label: str = ""
+    # content hash of the eval that will judge this child, pinned at spawn
+    eval_ref: str = ""
 
 
 @dataclass(frozen=True)

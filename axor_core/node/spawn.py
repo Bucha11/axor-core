@@ -167,6 +167,7 @@ class ChildSpawner:
                 context_fraction=parent_envelope.policy.child_context_fraction,
                 role=str(spawn_intent.payload.get("role") or ""),
                 executor_label=str(spawn_intent.payload.get("executor_label") or ""),
+                eval_ref=str(spawn_intent.payload.get("eval_ref") or ""),
             )
         )
 

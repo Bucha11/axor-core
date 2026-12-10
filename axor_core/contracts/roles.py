@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from axor_core.contracts.acceptance import AcceptanceSpec, Acceptor
     from axor_core.contracts.invokable import Invokable
     from axor_core.contracts.policy import ExecutionPolicy
 
@@ -42,6 +43,9 @@ class ChildRole:
                   ``"findings"`` — a JSON findings list, each finding checked
                   against the files the child actually read before the parent
                   sees it (axor_core.node.findings).
+    ``accept``    how the child's work is accepted (contracts/acceptance.py):
+                  the parent runs the eval on the returned artifact.
+    ``acceptor``  the runner of that eval. Required with ``accept``.
     """
 
     name: str
@@ -50,8 +54,13 @@ class ChildRole:
     policy: "ExecutionPolicy | None" = None
     description: str = ""
     output: str = "text"
+    accept: "AcceptanceSpec | None" = None
+    acceptor: "Acceptor | None" = None
 
     def __post_init__(self) -> None:
+        if self.accept is not None and self.acceptor is None:
+            raise ValueError(f"child role {self.name!r} declares acceptance but "
+                             "no acceptor to run it")
         if self.output not in ("text", "findings"):
             raise ValueError(f"child role output must be 'text' or 'findings', "
                              f"got {self.output!r}")

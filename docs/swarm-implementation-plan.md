@@ -25,7 +25,7 @@ Anchors checked against axor-core `ca20738` and axor-wrap of 2026-12-09.
 | G3 | Envelope labels checked against the sender's ledger | **done** (this branch) |
 | G1 | Trees run with `integrity_default="context"` | **done upstream** (0.13) — regression test only |
 | G4 + L1 | `send_message` intent; task assignment `{task_id, attempt, epoch}`, fencing, orphan results | **done** (this branch) |
-| G2 + E1, E3, E7 | Acceptance: pinned eval, run by the parent, bound to attempt + artifact digest | phase 1 |
+| G2 + E1, E3, E7 | Acceptance: pinned eval, run by the parent, bound to attempt + artifact digest | **core done** (this branch); bridge, tree `accept:` and EvidenceCase in axor-wrap / axor-eval |
 | E2, E4, E5 | Eval paths unwritable; eval provenance threshold; held-out evals | phase 2 |
 | C1–C8 | Checkpoint route: fixed gates checked in the world (axor-eval) and in the agents' context (axor-probe, expected drift); free path between gates; token benchmark in axor-lab | phase 2b |
 | W2, W1, W3 | Workspace writes carry the writer's root; unknown writers fail closed; git as an edge | phase 3 |
@@ -106,6 +106,15 @@ One envelope change covers both.
   (golden test), and the four tests pass.
 
 ### G2 + E1 + E3 + E7 — acceptance that cannot be faked or reused
+
+**Core done.** `contracts/acceptance.py` (`AcceptanceSpec`, `Acceptor`,
+`AcceptanceRecord`), `kernel/acceptance.py` (claim, verdict, reject effects,
+binding), `ChildRole(accept=..., acceptor=...)`, `GovernedNode.acceptance_refusal`
+for gates. `eval_ref` pinned on `ChildSpawnedEvent`. The executor may report
+`artifact_digest(node_id)`; otherwise the value hash is judged. A reject that
+allows no retry closes the task (`spawn_refused: task_closed`). A claimed pass the
+parent's run did not see always tightens to CAUTIOUS, whatever `on_reject` says.
+Tests: `tests/kernel/test_acceptance.py`, `tests/node/test_acceptance.py`.
 
 - **Contract.** `contracts/roles.py`: `ChildRole` gains
   `accept: AcceptanceSpec | None`:

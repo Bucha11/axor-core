@@ -61,6 +61,7 @@ from axor_core.node.export import ExportFilter
 from axor_core.node.assignments import AssignmentLedger
 from axor_core.node.intent_loop import IntentLoop
 from axor_core.kernel.assignment import Assignment
+from axor_core.contracts.acceptance import AcceptanceRecord
 from axor_core.node.spawn import ChildSpawner
 from axor_core.policy.analyzer import TaskAnalyzer
 from axor_core.policy.composer import PolicyComposer
@@ -217,6 +218,8 @@ class GovernedNode:
         self._child_spawner = ChildSpawner()
         # Attempts of the tasks this node delegates (kernel/assignment.py).
         self._assignments = AssignmentLedger()
+        # The parent's acceptance verdicts, by task_id (contracts/acceptance.py).
+        self._acceptances: dict[str, AcceptanceRecord] = {}
 
     async def run(
         self,
@@ -574,6 +577,94 @@ class GovernedNode:
         spawned, and a later return from the fenced attempt is an orphan."""
         return self._assignments.fence(task_id, reason=reason, by=by, attempt=attempt)
 
+    def acceptance(self, task_id: str) -> AcceptanceRecord | None:
+        """The parent's acceptance verdict on ``task_id``'s last judged attempt."""
+        return self._acceptances.get(task_id)
+
+    def acceptance_refusal(self, task_id: str, digest: str) -> str | None:
+        """For a gate that needs acceptance (merge, deploy, hand-off): may it act
+        on ``digest``? None = yes. The digest must be the accepted artifact and
+        its attempt must not have been fenced since."""
+        from axor_core.kernel.acceptance import binding_refusal
+
+        record = self._acceptances.get(task_id)
+        state = self._assignments.state(task_id)
+        fenced = bool(record is not None and state is not None
+                      and record.attempt in state.fenced)
+        return binding_refusal(record, digest, attempt_fenced=fenced)
+
+    async def _accept(self, role, assignment: Assignment | None, child_executor,
+                      child_id: str, output: str, envelope: ExecutionEnvelope,
+                      trace_events: list) -> tuple[AcceptanceRecord, str | None]:
+        """Run the role's eval on the child's artifact. Returns the record and,
+        on a rejection, the marker the parent is handed instead of the work.
+        Labels are not touched: acceptance is a record, never an endorsement."""
+        from axor_core.contracts.trace import TraceEvent
+        from axor_core.kernel.acceptance import (
+            acceptance_verdict,
+            claimed_pass,
+            reject_effect,
+        )
+        from axor_core.taint.fingerprint import content_fingerprint
+
+        spec = role.accept
+        digest = None
+        reported = getattr(child_executor, "artifact_digest", None)
+        if callable(reported):
+            try:
+                digest = reported(child_id)
+            except Exception:  # noqa: BLE001 - no digest = judge the value itself
+                log.warning("executor could not report an artifact for %s", child_id,
+                            exc_info=True)
+        if not digest:
+            digest = f"value:{content_fingerprint(output)}"
+        try:
+            seen = await role.acceptor.evaluate(spec, digest, output)
+            passed, out_digest, summary = seen.passed, seen.output_digest, seen.summary
+        except Exception as exc:  # noqa: BLE001 - an eval that cannot run accepts nothing
+            passed, out_digest = False, ""
+            summary = f"eval failed to run: {type(exc).__name__}"
+        accepted, mismatch = acceptance_verdict(passed, output)
+        record = AcceptanceRecord(
+            eval_ref=spec.eval_ref, artifact_digest=digest,
+            task_id=assignment.task_id if assignment else "",
+            attempt=assignment.attempt if assignment else 0,
+            observed_output_digest=out_digest, accepted=accepted,
+            claim_mismatch=mismatch, summary=summary[:200],
+        )
+        if assignment is not None:
+            self._acceptances[assignment.task_id] = record
+        payload = {**record.to_payload(), "child_node_id": child_id,
+                   "runner": spec.runner}
+        marker: str | None = None
+        if not accepted:
+            effect = reject_effect(spec.on_reject, claim_mismatch=mismatch)
+            payload["on_reject"] = spec.on_reject
+            payload["needs_operator"] = effect.needs_operator
+            payload["tightened"] = effect.tighten_to_cautious
+            if mismatch:
+                # only the matched words of the claim, never the child's answer
+                payload["claim"] = claimed_pass(output) or ""
+            if effect.tighten_to_cautious and self._degradation_engine is not None:
+                self._degradation_engine.tighten(
+                    DegradationLevel.CAUTIOUS,
+                    reason=("acceptance: child claimed a pass the parent's eval did "
+                            "not see" if mismatch else
+                            f"acceptance: {spec.eval_ref} rejected {child_id}"),
+                    trigger_intent="spawn",
+                )
+            if assignment is not None and not effect.retry_allowed:
+                self._assignments.close_task(assignment.task_id)
+            marker = (f"[child rejected by acceptance {spec.eval_ref}: {summary[:160]}]"
+                      + (" Retry with a narrower task." if effect.retry_allowed else "")
+                      + (" Escalated to the operator." if effect.needs_operator else ""))
+        trace_events.append(TraceEvent(
+            kind=(TraceEventKind.CHILD_ACCEPTED if accepted
+                  else TraceEventKind.CHILD_REJECTED),
+            node_id=envelope.node_id, sequence=len(trace_events), payload=payload,
+        ))
+        return record, marker
+
     def _fence_unrun(self, assignment: Assignment | None, reason: str, by: str) -> None:
         if assignment is not None:
             self._assignments.fence(assignment.task_id, reason=reason, by=by,
@@ -604,7 +695,9 @@ class GovernedNode:
         if role is not None:
             intent = Intent(
                 kind=intent.kind,
-                payload={**intent.payload, "executor_label": role.label},
+                payload={**intent.payload, "executor_label": role.label,
+                         **({"eval_ref": role.accept.eval_ref}
+                            if role.accept is not None else {})},
                 node_id=intent.node_id,
                 sequence=intent.sequence,
             )
@@ -849,6 +942,20 @@ class GovernedNode:
         if (orphan and self._taint_engine is not None
                 and not child_result.output and returned):
             self._taint_engine.register_value(returned, CausalRoot.cross_process_in())
+
+        # Acceptance: the parent runs the role's eval on the artifact itself. An
+        # orphan is not judged — it settled nothing. A rejection hands the parent
+        # a marker instead of the work; the marker quotes the eval's own output,
+        # which the child's code produced, so it enters untrusted.
+        if role is not None and role.accept is not None and not orphan:
+            _, marker = await self._accept(
+                role, assignment, child_executor, child_id,
+                str(child_result.output or ""), envelope, trace_events)
+            if marker is not None:
+                returned = marker
+                if self._taint_engine is not None:
+                    self._taint_engine.register_value(
+                        marker, CausalRoot.cross_process_in())
 
         # emit child_completed into parent trace
         from axor_core.contracts.trace import TraceEvent

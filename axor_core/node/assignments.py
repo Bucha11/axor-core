@@ -14,6 +14,7 @@ from axor_core.contracts.trace import TraceEvent, TraceEventKind
 from axor_core.kernel.assignment import (
     Assignment,
     ReturnVerdict,
+    close_task,
     TaskState,
     evaluate_return,
     fence_attempt,
@@ -68,6 +69,12 @@ class AssignmentLedger:
                        {"task_id": task_id, "attempt": a, "reason": reason, "by": by})
         self._tasks[task_id] = state
         return done
+
+    def close_task(self, task_id: str) -> None:
+        """No further attempt of ``task_id`` may start."""
+        state = self._tasks.get(task_id)
+        if state is not None:
+            self._tasks[task_id] = close_task(state)
 
     def fence_all(self, *, reason: str, by: str) -> None:
         """New epoch: every live attempt everywhere is fenced (lead takeover)."""

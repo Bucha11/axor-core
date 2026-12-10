@@ -48,6 +48,9 @@ class TaskState:
     live: frozenset[int] = field(default_factory=frozenset)
     fenced: frozenset[int] = field(default_factory=frozenset)
     settled: int | None = None
+    # closed by the parent (e.g. its acceptance rejected the work and the role
+    # allows no retry): no further attempt may start
+    closed: bool = False
 
 
 def spawn_refusal(state: TaskState | None) -> str | None:
@@ -58,6 +61,8 @@ def spawn_refusal(state: TaskState | None) -> str | None:
     """
     if state is None:
         return None
+    if state.closed:
+        return f"spawn_refused: task_closed (task {state.task_id!r} takes no more attempts)"
     pending = sorted(state.live - state.fenced)
     if pending:
         return (f"spawn_refused: {UNFENCED_PREDECESSOR} (task {state.task_id!r} "
@@ -71,8 +76,10 @@ def open_attempt(state: TaskState | None, task_id: str, epoch: int
     if state is None:
         state = TaskState(task_id=task_id, epoch=epoch)
     attempt = state.last_attempt + 1
+    # A new attempt reopens the task: its return is judged on its own. An
+    # earlier attempt cannot return into it — it is no longer live.
     new = replace(state, epoch=epoch, last_attempt=attempt,
-                  live=state.live | {attempt})
+                  live=state.live | {attempt}, settled=None)
     return new, Assignment(task_id=task_id, attempt=attempt, epoch=epoch)
 
 
@@ -107,8 +114,12 @@ def settle_attempt(state: TaskState, attempt: int) -> TaskState:
     return replace(state, live=state.live - {attempt}, settled=attempt)
 
 
+def close_task(state: TaskState) -> TaskState:
+    return replace(state, closed=True)
+
+
 __all__ = [
     "Assignment", "TaskState", "ReturnVerdict", "UNFENCED_PREDECESSOR",
     "spawn_refusal", "open_attempt", "fence_attempt", "evaluate_return",
-    "settle_attempt",
+    "settle_attempt", "close_task",
 ]

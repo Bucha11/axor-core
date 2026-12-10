@@ -57,3 +57,11 @@ def test_fencing_a_settled_attempt_does_not_unsettle_it() -> None:
     state, a1 = open_attempt(None, "t", epoch=0)
     state = settle_attempt(state, a1.attempt)
     assert fence_attempt(state, a1.attempt) == state
+
+
+def test_a_retry_after_a_settled_attempt_settles_on_its_own() -> None:
+    state, a1 = open_attempt(None, "t", epoch=0)
+    state = settle_attempt(state, a1.attempt)
+    state, a2 = open_attempt(state, "t", epoch=0)
+    assert evaluate_return(state, a1) == "orphan"
+    assert evaluate_return(state, a2) == "settle"

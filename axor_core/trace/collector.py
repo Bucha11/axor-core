@@ -393,7 +393,7 @@ _KIND_ALLOWED_FIELDS: dict[TraceEventKind, set[str]] = {
     TraceEventKind.INTENT_TRANSFORMED: {"tool"},
     TraceEventKind.INTENT_DENIED: {"intent_kind", "reason"},
     TraceEventKind.CHILD_SPAWNED: {
-        "child_node_id", "child_depth", "context_fraction",
+        "child_node_id", "child_depth", "context_fraction", "eval_ref",
     },
     TraceEventKind.TOKENS_SPENT: {
         "input_tokens", "output_tokens", "tool_tokens",
@@ -451,6 +451,18 @@ _KIND_ALLOWED_PAYLOAD: dict[TraceEventKind, set[str]] = {
         "before_tokens", "after_tokens", "compression_ratio",
     },
     TraceEventKind.EXTENSION_LOADED: {"name", "kind", "source"},
+    # assignment fencing and acceptance: identities, digests and verdicts only
+    TraceEventKind.ASSIGNMENT_FENCED: {"task_id", "attempt", "reason", "by"},
+    TraceEventKind.ORPHAN_RESULT: {"task_id", "attempt", "epoch"},
+    TraceEventKind.CHILD_ACCEPTED: {
+        "eval_ref", "artifact_digest", "task_id", "attempt",
+        "observed_output_digest", "child_node_id", "runner",
+    },
+    TraceEventKind.CHILD_REJECTED: {
+        "eval_ref", "artifact_digest", "task_id", "attempt",
+        "observed_output_digest", "child_node_id", "runner", "claim_mismatch",
+        "claim", "summary", "on_reject", "needs_operator", "tightened",
+    },
 }
 
 # TaskSignal fields safe to persist. raw_input is gated by persist_inputs.
