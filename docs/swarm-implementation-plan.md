@@ -32,7 +32,7 @@ Anchors checked against axor-core `ca20738` and axor-wrap of 2026-12-09.
 | G7, G8, L2, L3, G9 | Subtree floor; sibling and retry breakers; stop phases; budget slices | **done** — core (`kernel/control.py`, assignments, intent loop), axor-wrap (plane session/admission), control plane (`stop_phase`, `GET /{node}/stop-status`) |
 | G6, G10, E6 | Hook-channel auth; governed native subagents; eval strength | **done** — core (E6 verdict), axor-wrap (`agents/channel.py`, sidecar, runner, tree `swarm:`, accept `baseline`/`mutants`) |
 | L4, L5, O1–O5, W4 | Effect lease, remote spawn, supervisor exit, multi-operator org | **done** (O5 gate only) — core (`kernel/lease.py`, `kernel/org.py`, `federation/org.py`, intent loop, node), axor-wrap (`plane/org.py`, sidecar W4, runner exits), control plane (`exited` phase) |
-| M1–M13 | Mass swarms: signed swarm spec, deterministic controllers and slots, selector commands, recycling, continuous route, lane breakers, cohorts, client-side signer | **decisions done in core** (`kernel/swarm.py`, `federation/swarm.py`, `swarm/`); hosts, relay and the plane's fleet view not built |
+| M1–M13 | Mass swarms: signed swarm spec, deterministic controllers and slots, selector commands, recycling, continuous route, lane breakers, cohorts, client-side signer | **done, gate runner aside** — core (`kernel/swarm.py`, `federation/swarm.py`, `swarm/`), axor-wrap (`axor-wrap swarm` controller / signer / host), control plane (`/v1/swarms` relay, report, fleet view) |
 
 ---
 
@@ -701,7 +701,7 @@ Product behaviour and UI: control-plane `swarm-fleet-v0.1.md`.
   cohorts are compared within the same lane and period (gate pass rate, false claims,
   $ per merged PR, stale-picture rate); promote by spec version, roll back by command.
 
-### As built · decisions in core; transport and UI not built
+### As built · decisions, signer, hosts, relay, fleet view; the gate runner not built
 
 What exists is every decision the swarm makes, as pure functions over plain
 data, plus the controller, signer, merge queue and digest that call them.
@@ -758,6 +758,37 @@ of "Tests that fail today" below has one, run in-process.
   or merges; for more than `offline_grace`: no lease renewals. Every refusal is
   logged. Not built: `axor-wrap host`, the relay transport, and a KMS behind
   the signer.
+- Running it (axor-wrap `axor_wrap/swarm/`, `axor-wrap swarm keygen | sign |
+  launch | command | controller | signer | host`). The three processes are
+  `step(now)` loops over the plane's relay boxes (`/v1/swarms/{swarm}/mail/
+  {controller|signer|commands|host.<name>}`), all dialling out:
+  - the controller turns `slot_spawn` into spawn requests and asks the signer
+    every tick for a lease per live slot; a fence or recycle is an unsigned
+    `stop_agent` to the host (narrowing: anyone may ask a host to stop). A
+    host that has not reported for `host_stale` counts as down;
+  - the signer fills in the lease terms itself (`issued`, the spec's
+    `lease_ttl`), signs with the federation key, delivers to the host's box,
+    and sends each refusal to the controller, which reports it to the inbox.
+    With the plane unreachable it renews running agents' leases over a local
+    path (`local_send`) until `offline_grace`;
+  - a host starts an agent only on a spawn order signed by the federation key
+    for its own name, with the controller's labels in `AXOR_SWARM_LABELS`;
+    a lease runs to `issued + ttl`, so a replayed order extends nothing; when
+    it runs out the host stops the process. That is stricter than the spec's
+    "works on without effects": a host cannot take effects away from a CLI
+    agent short of stopping it, and the slot has already moved on. Operator
+    commands are matched against spawn labels: pause/resume (SIGSTOP/CONT),
+    stop/recycle/drain (stop). Quarantine is recorded but not enforced — no
+    sidecar hook for "no new PRs" yet.
+  - The plane stores the signed spec (only newer versions) and the
+    controller's report, carries the boxes in memory, and shows the fleet
+    (`#/swarms`: lanes against replicas, breakers, exceptions, inbox, the
+    spec). It verifies no signature and holds no key. Not built: launching
+    and commanding from the UI (both are CLI-signed), the "check before
+    launch" step (pool capacity, invariants on main), cohort comparison.
+  Tests: `tests/test_swarm_services.py` (axor-wrap: dead host respawn, forged
+  orders, a breached controller, selector pause, plane outage), control
+  plane `tests/test_swarms_api.py`.
 - Replay: the controller records each tick's inputs (`swarm_tick`), each spec
   version and each applied command; `swarm.controller.replay` re-decides every
   tick and reports any `slot_*` event it does not reproduce.
