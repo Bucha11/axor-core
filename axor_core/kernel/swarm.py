@@ -179,7 +179,9 @@ def parse_spec(doc: Mapping) -> SwarmSpec:
         template=_str(template, "name"), template_version=_str(template, "version"),
         template_allow_spawn=False, lanes=tuple(lanes), pools=tuple(pools),
         gate_pool=gate_pool,
-        usd_total=_int(doc, "usd_total"), usd_per_hour=_int(doc, "usd_per_hour"),
+        # a budget of 0 would spawn nothing, ever: a spec names a real one
+        usd_total=_int(doc, "usd_total", minimum=1),
+        usd_per_hour=_int(doc, "usd_per_hour", minimum=1),
         open_prs_per_agent=_int(doc, "open_prs_per_agent", default=1),
         lifetime=Lifetime(_int(life, "turns", default=200), _int(life, "seconds", default=4 * 3600),
                           _int(life, "tokens", default=2_000_000)),

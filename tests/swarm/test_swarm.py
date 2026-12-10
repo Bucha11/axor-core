@@ -474,3 +474,13 @@ def test_stale_answers_trip_the_lane_and_recycle_the_slot_replayably() -> None:
     assert any(e["kind"] == "slot_recycle" and e["payload"]["slot"] == slot.index
                for e in ctl.events)
     assert replay(ctl.events, grace=10) == []
+
+
+def test_a_spec_with_a_zero_budget_is_refused_not_silently_spawnless() -> None:
+    for key in ("usd_total", "usd_per_hour"):
+        with pytest.raises(SpecError, match=key):
+            parse_spec(_doc(**{key: 0}))
+        doc = _doc()
+        del doc[key]
+        with pytest.raises(SpecError, match=key):
+            parse_spec(doc)
