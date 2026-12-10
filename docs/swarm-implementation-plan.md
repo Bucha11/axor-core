@@ -32,7 +32,7 @@ Anchors checked against axor-core `ca20738` and axor-wrap of 2026-12-09.
 | G7, G8, L2, L3, G9 | Subtree floor; sibling and retry breakers; stop phases; budget slices | **done** — core (`kernel/control.py`, assignments, intent loop), axor-wrap (plane session/admission), control plane (`stop_phase`, `GET /{node}/stop-status`) |
 | G6, G10, E6 | Hook-channel auth; governed native subagents; eval strength | **done** — core (E6 verdict), axor-wrap (`agents/channel.py`, sidecar, runner, tree `swarm:`, accept `baseline`/`mutants`) |
 | L4, L5, O1–O5, W4 | Effect lease, remote spawn, supervisor exit, multi-operator org | **done** (O5 gate only) — core (`kernel/lease.py`, `kernel/org.py`, `federation/org.py`, intent loop, node), axor-wrap (`plane/org.py`, sidecar W4, runner exits), control plane (`exited` phase) |
-| M1–M13 | Mass swarms: signed swarm spec, deterministic controllers and slots, selector commands, recycling, continuous route, lane breakers, cohorts, client-side signer | **done, gate runner aside** — core (`kernel/swarm.py`, `federation/swarm.py`, `swarm/`), axor-wrap (`axor-wrap swarm` controller / signer / host), control plane (`/v1/swarms` relay, report, fleet view) |
+| M1–M13 | Mass swarms: signed swarm spec, deterministic controllers and slots, selector commands, recycling, continuous route, lane breakers, cohorts, client-side signer | **done** — core (`kernel/swarm.py`, `federation/swarm.py`, `swarm/`), axor-wrap (`axor-wrap swarm` controller / signer / host / gate), control plane (`/v1/swarms` relay, report, fleet view) |
 
 ---
 
@@ -701,7 +701,7 @@ Product behaviour and UI: control-plane `swarm-fleet-v0.1.md`.
   cohorts are compared within the same lane and period (gate pass rate, false claims,
   $ per merged PR, stale-picture rate); promote by spec version, roll back by command.
 
-### As built · decisions, signer, hosts, relay, fleet view; the gate runner not built
+### As built · decisions, signer, hosts, gate runner, relay, fleet view
 
 What exists is every decision the swarm makes, as pure functions over plain
 data, plus the controller, signer, merge queue and digest that call them.
@@ -789,6 +789,29 @@ of "Tests that fail today" below has one, run in-process.
   Tests: `tests/test_swarm_services.py` (axor-wrap: dead host respawn, forged
   orders, a breached controller, selector pause, plane outage), control
   plane `tests/test_swarms_api.py`.
+- The gate runner (`axor_wrap/swarm/gate.py`, `axor-wrap swarm gate`), on a
+  `gate_pool` machine with its own key pinned in the spec. Agents push
+  branches; a PR is announced to `gate.<name>` with its branch and head sha.
+  One PR at a time: fetch, refuse if the branch moved, rebase onto current
+  main (a conflict is a refusal), then invariants, tests, weakened tests (a
+  `def test_*` gone or a skip/xfail added under `tests/`), the deck on main
+  and on the PR (an integer score; `strict` means it must be higher), and for
+  deck-only PRs add-only and author+lane on every item. The result is signed
+  (`type: result`, GATE_TAG) and sent to the signer; refusals go to the
+  operator's inbox. The signer signs a merge only for a `pass` from a
+  `gate_pool` gate whose `base_sha` equals the main the gate last signed
+  (`type: main`, increasing `seq`); the gate pushes fast-forward only, so a
+  main that moved is refused by git as well. After a merge the post-merge
+  check runs; a failure halts the queue and proposes a revert. Halting,
+  reverting and resuming are operator-signed commands (`halt_merge_queue`,
+  `revert {sha}`, `lift_breaker {breaker: merge_queue}`); the gate executes
+  the revert. The held-out command runs every `held_out_every` merges and its
+  score goes to the operator's inbox only. Not built: reviews (the gate
+  requires none), coverage and the deck/held-out divergence breaker.
+  Tests: axor-wrap `tests/test_swarm_gate.py` on a real git remote — two PRs
+  that break together, not beating main, weakened tests, deck rules, an
+  agent's own "passed" file, forged merge orders, a post-merge failure and
+  its signed revert.
 - Replay: the controller records each tick's inputs (`swarm_tick`), each spec
   version and each applied command; `swarm.controller.replay` re-decides every
   tick and reports any `slot_*` event it does not reproduce.
