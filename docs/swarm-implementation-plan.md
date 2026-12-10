@@ -864,6 +864,21 @@ of "Tests that fail today" below has one, run in-process.
   five, and reports `shared_source` with the resource ids. The plane carries
   hashes and, for a trace, the named suspects only. Without the salt or
   axor-sentinel a host reports no reads and the trace stays git-only.
+  A named source becomes a fact for axor-sentinel's rule P5
+  (`sentinel/traces.py`): traced once WATCH, by two different wrong pictures
+  FLAGGED. The gate signs `{type: reputation, version, at, levels, facts}`
+  (integers and strings only) and sends it to every host, again every
+  `reputation_every` steps for a host that restarted. A host takes only the
+  newest version signed with the pinned gate key and writes it as a sentinel
+  snapshot into each agent's `$AXOR_SWARM_REPUTATION`; the agent's hook,
+  after a call that read a WATCH or FLAGGED resource, says so beside the
+  result. Nothing is refused. A PR whose author read a FLAGGED source carries
+  `flagged_reads` in its host-signed announcement — from the host's memory,
+  not the agent's directory — and the gate wants at least one review for it,
+  whatever `reviews_required` says. An operator-signed
+  `attest_source {resource}` (the fleet view's "attest") discharges what was
+  traced so far; the controller leaves that command to the gate. The inbox
+  gets `source_flagged` when a source first turns FLAGGED.
 - Main before launch (§10.3 "invariants hold on main"): the gate runs without
   a spec (`axor-wrap swarm gate --swarm <id>`), checks main's invariants and
   signs `{type: main, main_sha, invariants, invariants_failed}`; it posts that
