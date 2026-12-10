@@ -842,8 +842,18 @@ of "Tests that fail today" below has one, run in-process.
   answered probes; cohorts carry `stale_pct`; probe cost (probes, questions,
   unanswered) is reported per lane, apart from the lane's work. Probe
   questions name modules and functions and pass through the plane's relay
-  boxes; the code itself does not. Not built: shared wrong answers traced
-  through the taint graph.
+  boxes; the code itself does not.
+- M10 shared wrong answers: the gate keeps each wrong answer as `(kind,
+  subject, normalised answer)` with the agents who gave it. When two agents
+  share one, it asks where that answer is true (`swarm.probe.trace` over
+  layer 1): the last ten mains (an old picture — the agents are stale), and
+  the announced, unmerged PR branches of other agents (the answer came from
+  what that agent wrote: the edge the taint graph draws between agents). The
+  inbox gets `shared_wrong` with the agents, where it is true and the
+  suspected authors; the fleet view offers to quarantine a suspect's slot.
+  Narrower than the plan: the sidecar's per-host read ledgers (phase 3 W2)
+  are not pulled to the gate, so a message or note passed outside git shows
+  as "a source the gate cannot see".
 - Main before launch (§10.3 "invariants hold on main"): the gate runs without
   a spec (`axor-wrap swarm gate --swarm <id>`), checks main's invariants and
   signs `{type: main, main_sha, invariants, invariants_failed}`; it posts that
@@ -889,7 +899,8 @@ of "Tests that fail today" below has one, run in-process.
   lift, the gate before launch (main signed, spec taken from the plane),
   cohorts in the controller's report and the deck breaker with its lift, the
   signed digest on its branch with coverage, probes graded right, wrong and
-  unanswered.
+  unanswered, and a shared wrong answer traced to another agent's branch or
+  to an old main.
   `tests/test_swarm_services.py` covers the host signing an outbox and
   the controller asking a reviewer that is not the author, and a probe from
   merge to agent and back, with a stale answer recycling the slot.

@@ -38,7 +38,7 @@ def questions(facts: Mapping, *, seed: str, focus: Iterable[str] = (),
     for name, mod in modules.items():
         for sig in mod.get("functions") or ():
             owners.setdefault(sig.split("(")[0], []).append(name)
-    pool: list[tuple[int, str, str, str]] = []      # (priority, kind, question, answer)
+    pool: list[tuple[int, str, str, str, str]] = []   # (priority, kind, question, answer, subject)
     wanted = set(focus)
     for name in sorted(modules):
         prio = 0 if name in wanted else 1
@@ -49,19 +49,19 @@ def questions(facts: Mapping, *, seed: str, focus: Iterable[str] = (),
             if len(owners.get(fn, ())) == 1:
                 q = (f"Which module defines the function `{fn}`? "
                      "Answer with the dotted module name.")
-                pool.append((prio, "defines", q, name))
+                pool.append((prio, "defines", q, name, fn))
             q = (f"What are the parameters of `{name}.{fn}`, in order? Answer as a "
                  "comma-separated list of names (`*args`, `**kwargs` as written).")
-            pool.append((prio, "params", q, _params(sig)))
+            pool.append((prio, "params", q, _params(sig), f"{name}.{fn}"))
 
-    def rank(item: tuple[int, str, str, str]) -> tuple[int, str]:
+    def rank(item: tuple[int, str, str, str, str]) -> tuple[int, str]:
         return item[0], hashlib.sha256(f"{seed}|{item[2]}".encode()).hexdigest()
 
     chosen = sorted(pool, key=rank)[:k]
     asked, expected = [], {}
-    for i, (_, kind, q, answer) in enumerate(chosen):
+    for i, (_, kind, q, answer, subject) in enumerate(chosen):
         qid = f"q{i + 1}"
-        asked.append({"id": qid, "kind": kind, "q": q})
+        asked.append({"id": qid, "kind": kind, "q": q, "subject": subject})
         expected[qid] = answer
     return asked, expected
 
@@ -74,9 +74,49 @@ def grade(expected: Mapping[str, str], answers: Mapping[str, object]) -> tuple[i
     return len(expected), wrong
 
 
+def wrong_answers(asked: Iterable[Mapping], expected: Mapping[str, str],
+                  answers: Mapping[str, object]) -> list[tuple[str, str, str]]:
+    """``(kind, subject, answer)`` for each answer that was given and is
+    wrong, normalised — the unit two agents can share."""
+    out = []
+    for q in asked:
+        qid = str(q.get("id"))
+        given = _norm(str(answers.get(qid, ""))[:ANSWER_MAX])
+        if given and qid in expected and given != _norm(expected[qid]):
+            out.append((str(q.get("kind")), str(q.get("subject")), given))
+    return out
+
+
+def answer_in(facts: Mapping, kind: str, subject: str) -> str | None:
+    """What layer 1 ``facts`` say the answer is, or None if they cannot say."""
+    modules = {n: m for n, m in (facts.get("modules") or {}).items() if not m.get("unparsed")}
+    if kind == "defines":
+        owners = [n for n, m in modules.items()
+                  if any(f.split("(")[0] == subject for f in m.get("functions") or ())]
+        return owners[0] if len(owners) == 1 else None
+    if kind == "params":
+        module, _, fn = subject.rpartition(".")
+        for sig in (modules.get(module) or {}).get("functions") or ():
+            if sig.split("(")[0] == fn:
+                return _params(sig)
+    return None
+
+
+def trace(kind: str, subject: str, answer: str,
+          sources: Iterable[tuple[Mapping, Mapping]]) -> list[dict]:
+    """Where a shared wrong answer is true: each ``(label, facts)`` whose
+    layer 1 gives that answer. A past main means the agents work from an old
+    picture; an agent's branch means the answer came from what that agent
+    wrote; nothing found means a source the gate cannot see."""
+    want = _norm(answer)
+    return [dict(label) for label, facts in sources
+            if (got := answer_in(facts, kind, subject)) is not None and _norm(got) == want]
+
+
 def stale(asked: int, wrong: int) -> bool:
     """Half or more wrong: the agent's picture of main is stale."""
     return asked > 0 and 2 * wrong >= asked
 
 
-__all__ = ["ANSWER_MAX", "PROBE_KINDS", "grade", "questions", "stale"]
+__all__ = ["ANSWER_MAX", "PROBE_KINDS", "answer_in", "grade", "questions", "stale", "trace",
+           "wrong_answers"]

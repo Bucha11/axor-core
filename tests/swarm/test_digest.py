@@ -82,3 +82,22 @@ def test_probes_ask_about_changed_modules_first_and_grade_against_layer1() -> No
     assert grade(expected, {"q1": expected["q1"]}) == (2, 1) and stale(2, 1)
     # nothing an agent wrote is asked about: no docstring or comment text
     assert "ignore" not in " ".join(q["q"] for q in questions(facts, seed="s", k=10)[0]).lower()
+
+
+def test_a_shared_wrong_answer_is_traced_to_where_it_is_true() -> None:
+    from axor_core.swarm.probe import answer_in, questions, trace, wrong_answers
+
+    old = layer1({"bot/util.py": "def clean(text):\n    return text\n"})
+    branch = layer1({"bot/util.py": "def clean(text, strict):\n    return text\n"})
+    now = layer1({"bot/util.py": "def clean(text, *, keep):\n    return text\n"})
+    asked, expected = questions(now, seed="s", k=5)
+    [params] = [q for q in asked if q["kind"] == "params"]
+    assert answer_in(now, "params", "bot.util.clean") == "text, keep"
+    wrong = wrong_answers(asked, expected, {params["id"]: "Text, Strict", "q9": "x"})
+    assert wrong == [("params", "bot.util.clean", "text, strict")]
+    sources = [({"source": "main", "sha": "old"}, old),
+               ({"source": "branch", "branch": "agent/x", "author": "answers/2#1"}, branch)]
+    assert trace(*wrong[0], sources) == [{"source": "branch", "branch": "agent/x",
+                                          "author": "answers/2#1"}]
+    assert trace("params", "bot.util.clean", "text", sources) == [{"source": "main", "sha": "old"}]
+    assert trace("params", "bot.util.clean", "made up", sources) == []
