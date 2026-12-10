@@ -24,7 +24,7 @@ Anchors checked against axor-core `ca20738` and axor-wrap of 2026-12-09.
 |---|---|---|
 | G3 | Envelope labels checked against the sender's ledger | **done** (this branch) |
 | G1 | Trees run with `integrity_default="context"` | **done upstream** (0.13) — regression test only |
-| G4 + L1 | `send_message` intent; task assignment `{task_id, attempt, epoch}`, fencing, orphan results | phase 1 |
+| G4 + L1 | `send_message` intent; task assignment `{task_id, attempt, epoch}`, fencing, orphan results | **done** (this branch) |
 | G2 + E1, E3, E7 | Acceptance: pinned eval, run by the parent, bound to attempt + artifact digest | phase 1 |
 | E2, E4, E5 | Eval paths unwritable; eval provenance threshold; held-out evals | phase 2 |
 | C1–C8 | Checkpoint route: fixed gates checked in the world (axor-eval) and in the agents' context (axor-probe, expected drift); free path between gates; token benchmark in axor-lab | phase 2b |
@@ -66,6 +66,15 @@ Anchors checked against axor-core `ca20738` and axor-wrap of 2026-12-09.
   resolve to `"context"`, so a future config change cannot silently reopen C3.
 
 ### G4 + L1 — messages as intents, tasks as attempts
+
+**Done.** `kernel/assignment.py` (pure fold), `node/assignments.py` (ledger,
+`GovernedNode.fence_assignment`), spawn gate in `IntentLoop._gate_spawn`
+(`task_id` arg = retry), `MessageEnvelope.assignment` (signed only when
+present), `SendMessageTool` (the intent is an ordinary tool call, so the whole
+pipeline gates it). A refused retry is recorded under the `capability` gate
+with reason `spawn_refused: unfenced_predecessor`. A dead child fences its own
+attempt (`node_stale`). Tests: `tests/kernel/test_assignment.py`,
+`tests/node/test_assignment_fencing.py`.
 
 One envelope change covers both.
 

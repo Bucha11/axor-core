@@ -58,7 +58,9 @@ from axor_core.tokens import estimate_tokens
 from axor_core.degradation.engine import DegradationEngine
 from axor_core.node.envelope import EnvelopeBuilder
 from axor_core.node.export import ExportFilter
+from axor_core.node.assignments import AssignmentLedger
 from axor_core.node.intent_loop import IntentLoop
+from axor_core.kernel.assignment import Assignment
 from axor_core.node.spawn import ChildSpawner
 from axor_core.policy.analyzer import TaskAnalyzer
 from axor_core.policy.composer import PolicyComposer
@@ -213,6 +215,8 @@ class GovernedNode:
         self._envelope_builder = EnvelopeBuilder()
         self._export_filter = ExportFilter()
         self._child_spawner = ChildSpawner()
+        # Attempts of the tasks this node delegates (kernel/assignment.py).
+        self._assignments = AssignmentLedger()
 
     async def run(
         self,
@@ -361,8 +365,11 @@ class GovernedNode:
         _parent_pol = policy
         _trace_events = trace_events
 
+        self._assignments.bind(trace_events, envelope.node_id)
+
         async def _spawn_child_callback(
             tool_use_id: str, task: str, context_hint: str, role: str | None = None,
+            assignment: Assignment | None = None,
         ) -> str:
             from axor_core.errors.exceptions import (
                 ChildNotAllowedError,
@@ -387,10 +394,13 @@ class GovernedNode:
                     extension_bundle=_ext_bundle,
                     parent_policy=_parent_pol,
                     trace_events=_trace_events,
+                    assignment=assignment,
                 )
             except (ChildNotAllowedError, MaxDepthExceededError) as e:
+                self._fence_unrun(assignment, "spawn_denied", envelope.node_id)
                 return f"[child spawn denied: {e}]"
             except Exception as e:
+                self._fence_unrun(assignment, "spawn_failed", envelope.node_id)
                 return f"[child spawn failed: {e}]"
 
         intent_loop = IntentLoop(
@@ -399,6 +409,7 @@ class GovernedNode:
             current_depth=self._depth,
             tool_result_callback=tool_result_callback,
             spawn_callback=_spawn_child_callback,
+            assignment_gate=self._assignments.open,
             # _handle_spawn builds the child's engine by inheriting this one
             # (context root, trusted index, integrity mode), so the loop may judge
             # a spawn on what the task visibly carries — see _spawn_taint_reason.
@@ -549,6 +560,25 @@ class GovernedNode:
 
     # ── Spawn child ────────────────────────────────────────────────────────────
 
+    # ── Assignment fencing ───────────────────────────────────────────────────
+
+    @property
+    def assignments(self) -> AssignmentLedger:
+        """The attempts this node has delegated, by task_id."""
+        return self._assignments
+
+    def fence_assignment(self, task_id: str, *, reason: str, by: str,
+                         attempt: int | None = None) -> list[int]:
+        """Declare a delegated attempt dead (default: every live attempt of
+        ``task_id``). Emits ASSIGNMENT_FENCED; a retry of the task may then be
+        spawned, and a later return from the fenced attempt is an orphan."""
+        return self._assignments.fence(task_id, reason=reason, by=by, attempt=attempt)
+
+    def _fence_unrun(self, assignment: Assignment | None, reason: str, by: str) -> None:
+        if assignment is not None:
+            self._assignments.fence(assignment.task_id, reason=reason, by=by,
+                                    attempt=assignment.attempt)
+
     async def _handle_spawn_child(
         self,
         intent: Intent,
@@ -556,10 +586,16 @@ class GovernedNode:
         extension_bundle: ExtensionBundle | None,
         parent_policy: ExecutionPolicy,
         trace_events: list,
+        assignment: Assignment | None = None,
     ) -> str:
         """
         Handle spawn_child intent — create a child GovernedNode and run it.
         Budget check happens before spawning.
+
+        With an ``assignment``, the child's return is judged by the fence
+        (kernel/assignment.py): it settles the task, or — if the attempt was
+        fenced meanwhile — it is an orphan, kept as evidence, handed back marked
+        and tainted, and settles nothing.
         """
         child_task = intent.payload.get("task", envelope.task)
         # The role was gated in the loop (declared, model switch allowed); here it
@@ -580,8 +616,10 @@ class GovernedNode:
                 child_task=child_task,
             )
             if envelope.cancel_token.is_cancelled():
+                self._fence_unrun(assignment, "budget_exhausted", envelope.node_id)
                 return "[child spawn denied: budget exhausted]"
             if decision.action == OptimizationAction.DENY_CHILD:
+                self._fence_unrun(assignment, "budget_denied", envelope.node_id)
                 return f"[child spawn denied: {decision.reason}]"
             if decision.action == OptimizationAction.COMPRESS_CONTEXT:
                 log.warning(
@@ -723,6 +761,9 @@ class GovernedNode:
                     f"returning ({type(exc).__name__})",
                     trigger_intent="spawn",
                 )
+            # A dead attempt is fenced, so the task may be retried; a return
+            # that somehow still arrives from it later is an orphan.
+            self._fence_unrun(assignment, "node_stale", envelope.node_id)
             return f"[child failed: node_stale ({type(exc).__name__})]"
 
         # An executor whose tool calls ran OUTSIDE this node's loop — a CLI agent
@@ -761,6 +802,17 @@ class GovernedNode:
             checked = verify_findings(child_result.output, executed)
             returned = _json.dumps(checked, ensure_ascii=False)
 
+        # The fence decides whether this return counts. An orphan's output is
+        # marked as such for the parent, and its provenance below gains an
+        # untrusted cross-process root whatever else it carries: a superseded
+        # attempt's answer is evidence, never a fact the parent may act on.
+        orphan = (assignment is not None
+                  and self._assignments.close(assignment) == "orphan")
+        if orphan:
+            returned = (f"[orphan result: task {assignment.task_id!r} attempt "
+                        f"{assignment.attempt} was fenced; this output settles "
+                        f"nothing]\n{returned}")
+
         # Provenance of the child's returned output, registered into the parent's
         # per-value ledger so a parent sink later carrying it is gated. A checked
         # findings answer is a re-encoding of the child's output, so it carries the
@@ -776,6 +828,9 @@ class GovernedNode:
                 child_root = child_taint.derive_value(child_result.output)
                 if external_root is not None:
                     child_root = CausalRoot.mint(child_root, external_root)
+                if orphan:
+                    child_root = CausalRoot.mint(child_root,
+                                                 CausalRoot.cross_process_in())
                 self._taint_engine.register_value(child_result.output, child_root)
                 if returned is not child_result.output:
                     self._taint_engine.register_value(returned, child_root)
@@ -790,6 +845,10 @@ class GovernedNode:
                 self._taint_engine.register_value(child_result.output, remint)
                 if returned is not child_result.output:
                     self._taint_engine.register_value(returned, remint)
+
+        if (orphan and self._taint_engine is not None
+                and not child_result.output and returned):
+            self._taint_engine.register_value(returned, CausalRoot.cross_process_in())
 
         # emit child_completed into parent trace
         from axor_core.contracts.trace import TraceEvent

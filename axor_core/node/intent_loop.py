@@ -167,6 +167,7 @@ class IntentLoop:
         reputation_enricher: "ReputationEnricher | None" = None,
         max_intents_per_session: int | None = None,
         max_total_spawns: int | None = None,
+        assignment_gate: "Callable[[str], tuple[Any, str | None]] | None" = None,
         budget_cap_calls: int | None = None,
         budget_cap_cost: float | None = None,
         tool_weights: "dict[str, float] | None" = None,
@@ -245,6 +246,10 @@ class IntentLoop:
         # DoS guards — opt-in (None = unlimited). GovernedSession sets prod defaults.
         self._max_intents_per_session = max_intents_per_session
         self._max_total_spawns = max_total_spawns
+        # Assignment fencing (kernel/assignment.py): task_id -> (assignment,
+        # refusal). Opens the next attempt of a task, or refuses while an earlier
+        # attempt is neither settled nor fenced. None = no fencing (host-wired).
+        self._assignment_gate = assignment_gate
         # Budget: an operator-declared ceiling on APPROVED tool calls per run
         # (spec §15). Enforced HERE at the loop boundary — the same cap the replay
         # kernel checks (axor_core.kernel.replay.evaluate_call, category="budget"),
@@ -1257,10 +1262,10 @@ class IntentLoop:
         args = payload.get("args", {}) or {}
         children = args.get("children")
         if children is None:
-            reason = self._gate_spawn(args, payload, envelope)
+            reason, assignment = self._gate_spawn(args, payload, envelope, tool_use_id)
             if reason is not None:
                 return _denial_result(tool_name, reason), False
-            return await self._run_child(tool_use_id, args), True
+            return await self._run_child(tool_use_id, args, assignment), True
 
         # A batch. Shape first: a malformed batch is denied whole and recorded,
         # before any child counts against a cap.
@@ -1284,30 +1289,32 @@ class IntentLoop:
         import asyncio
 
         outcome: list[dict] = []
-        runs: list[tuple[int, dict]] = []
+        runs: list[tuple[int, dict, Any]] = []
         for index, child_args in enumerate(children):
-            reason = self._gate_spawn(
-                child_args, {"tool": tool_name, "args": child_args}, envelope)
+            reason, assignment = self._gate_spawn(
+                child_args, {"tool": tool_name, "args": child_args}, envelope,
+                f"{tool_use_id}#{index}")
             entry: dict = {"index": index, "role": child_args.get("role") or ""}
             if reason is not None:
                 entry.update(status="denied", reason=reason)
             else:
-                runs.append((index, child_args))
+                runs.append((index, child_args, assignment))
             outcome.append(entry)
 
         if runs:
             results = await asyncio.gather(*(
-                self._run_child(f"{tool_use_id}#{index}", child_args)
-                for index, child_args in runs
+                self._run_child(f"{tool_use_id}#{index}", child_args, assignment)
+                for index, child_args, assignment in runs
             ))
-            for (index, _), result in zip(runs, results):
+            for (index, _, _), result in zip(runs, results):
                 outcome[index].update(status="ok", output=result)
         return {"children": outcome}, any(e["status"] == "ok" for e in outcome)
 
-    def _gate_spawn(self, args: dict, payload: dict, envelope: ExecutionEnvelope
-                    ) -> str | None:
+    def _gate_spawn(self, args: dict, payload: dict, envelope: ExecutionEnvelope,
+                    tool_use_id: str = "") -> tuple[str | None, Any]:
         """Every gate one child passes, in order; the first denial is recorded
-        and returned. None = approved, and the spawn is counted."""
+        and returned as (reason, None). (None, assignment) = approved: the spawn
+        is counted and, with fencing on, its attempt opened."""
         self._intent_sequence += 1
         spawn_intent = Intent(
             kind=IntentKind.SPAWN_CHILD,
@@ -1321,13 +1328,13 @@ class IntentLoop:
         decision = self.resolve_spawn_intent(spawn_intent, envelope)
         if decision.kind == PolicyDecisionKind.DENY:
             self._record_denial(spawn_intent, decision.reason, envelope, "capability")
-            return decision.reason
+            return decision.reason, None
         # Which agent/model the child runs on is operator configuration; the
         # spawn may only pick a declared role, and switching models is authority.
         role_reason = self._role_reason(args.get("role"), envelope)
         if role_reason is not None:
             self._record_denial(spawn_intent, role_reason, envelope, "capability")
-            return role_reason
+            return role_reason, None
         # Per-value carrier/taint gate — the capability check above only asks
         # "may this node spawn"; it does not inspect WHAT drives the spawn. A
         # tainted free-text task is prompt injection reaching an
@@ -1339,10 +1346,23 @@ class IntentLoop:
         taint_reason = self._spawn_taint_reason(args)
         if taint_reason is not None:
             self._record_denial(spawn_intent, taint_reason, envelope, "taint_enforcement")
-            return taint_reason
+            return taint_reason, None
+        # Assignment fencing, last: every other gate has admitted the spawn, so
+        # an attempt is opened only for a child that will actually run. A
+        # task_id the model names is a retry of that task; without one, each
+        # spawn is its own task.
+        assignment = None
+        if self._assignment_gate is not None:
+            task_id = args.get("task_id")
+            if not isinstance(task_id, str) or not task_id:
+                task_id = tool_use_id
+            assignment, refusal = self._assignment_gate(task_id)
+            if refusal is not None:
+                self._record_denial(spawn_intent, refusal, envelope, "capability")
+                return refusal, None
         # Approved — count this spawn once, here.
         self._spawn_count += 1
-        return None
+        return None, assignment
 
     def _role_reason(self, role: object, envelope: ExecutionEnvelope) -> str | None:
         if role is None or role == "":
@@ -1360,13 +1380,19 @@ class IntentLoop:
                     f"'{envelope.policy.name}' does not allow a model switch")
         return None
 
-    async def _run_child(self, tool_use_id: str, args: dict) -> Any:
+    async def _run_child(self, tool_use_id: str, args: dict,
+                         assignment: Any = None) -> Any:
         task = args.get("task", "")
         context_hint = args.get("context_hint", "")
         role = args.get("role")
+        extra: dict = {}
         if role:
-            return await self._spawn_callback(tool_use_id, task, context_hint, role=role)
-        return await self._spawn_callback(tool_use_id, task, context_hint)
+            extra["role"] = role
+        # Only a loop with fencing on hands one over, and only the wrapper's own
+        # callback (which wired the gate) is asked to take it.
+        if assignment is not None:
+            extra["assignment"] = assignment
+        return await self._spawn_callback(tool_use_id, task, context_hint, **extra)
 
     def resolve_spawn_intent(
         self,

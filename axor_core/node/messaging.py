@@ -27,6 +27,8 @@ from axor_core.federation.ladder import (
     receive_foreign,
 )
 from axor_core.federation.signing import Signer, Verifier
+from axor_core.capability.executor import ToolHandler
+from axor_core.kernel.assignment import Assignment
 from axor_core.kernel.events import Event, EventKind, Verdict
 from axor_core.kernel.messaging import (
     EDGE_KINDS,
@@ -72,17 +74,26 @@ class MessageEnvelope:
     value_ref: str = ""
     signature: bytes = b""
     algorithm: str = ""
+    # Which attempt of which delegated task this message belongs to
+    # (kernel/assignment.py). Signed with the rest: a result cannot be moved
+    # from a fenced attempt onto the live one without breaking the signature.
+    assignment: Assignment | None = None
 
     def signed_payload(self) -> bytes:
         """Canonical byte string the federation signature covers. Binds
-        identity, edge, value hash and labels — an envelope cannot be detached
-        from its value or have its labels stripped without breaking the sig."""
+        identity, edge, value hash, labels and — when present — the assignment:
+        an envelope cannot be detached from its value, have its labels stripped
+        or be re-attributed to another attempt without breaking the sig. An
+        envelope without an assignment signs exactly the bytes it always did."""
         src = ",".join(sorted(s.value for s in self.root.sources))
         vh = content_fingerprint(self.value)
-        return (
+        base = (
             f"{self.msg_id}\x1f{self.from_node}\x1f{self.to_node}"
             f"\x1f{self.edge_kind}\x1f{vh}\x1f{src}\x1f{int(self.root.sensitive)}"
-        ).encode()
+        )
+        if self.assignment is not None:
+            base += f"\x1fa:{self.assignment.canonical()}"
+        return base.encode()
 
 
 def make_envelope(
@@ -94,6 +105,7 @@ def make_envelope(
     *,
     value_ref: str | None = None,
     signer: Signer | None = None,
+    assignment: Assignment | None = None,
 ) -> MessageEnvelope:
     """Build an envelope for ``value``, deriving its labels from the sender's
     own per-value ledger (the value's ACTUAL provenance — clean stays clean,
@@ -106,6 +118,7 @@ def make_envelope(
         value=value,
         root=sender.derive_value(value),
         value_ref=value_ref or f"v_{content_fingerprint(value)[:12]}",
+        assignment=assignment,
     )
     if signer is not None:
         env = replace(
@@ -187,6 +200,8 @@ class InMemoryMessageBus:
             "value_ref": env.value_ref,
             "carried": {"root": _root_payload(env.root)},
         }
+        if env.assignment is not None:
+            payload["assignment"] = env.assignment.to_dict()
         if reason:
             payload["reason"] = reason
         return Event(
@@ -305,3 +320,52 @@ class InMemoryMessageBus:
 
     def inbox(self, node_id: str) -> list[MessageEnvelope]:
         return list(self._inboxes.get(node_id, ()))
+
+
+class SendMessageTool(ToolHandler):
+    """The ``send_message`` intent as a governed tool.
+
+    Registered on a node's CapabilityExecutor, a message is an ordinary tool
+    call: it passes the node's whole gate pipeline — capability, degradation
+    (a LOCKED node sends nothing), call/cost budget, taint — before this
+    handler runs, and then the bus's own send gate on the value's labels.
+    The handler never decides anything itself.
+
+    Args: ``to`` (node id), ``value`` (the message), ``edge_kind`` (default
+    ``lateral``).
+    """
+
+    def __init__(
+        self,
+        bus: InMemoryMessageBus,
+        from_node: str,
+        sender: TaintEngine,
+        *,
+        signer: Signer | None = None,
+        assignment_for: Callable[[str], Assignment | None] | None = None,
+        default_edge: str = "lateral",
+    ) -> None:
+        self._bus = bus
+        self._from = from_node
+        self._sender = sender
+        self._signer = signer
+        self._assignment_for = assignment_for or (lambda to: None)
+        self._default_edge = default_edge
+
+    @property
+    def name(self) -> str:
+        return "send_message"
+
+    async def execute(self, args: dict) -> dict:
+        to = str(args.get("to", ""))
+        edge = str(args.get("edge_kind") or self._default_edge)
+        env = make_envelope(
+            self._sender, self._from, to, edge, args.get("value", ""),
+            signer=self._signer, assignment=self._assignment_for(to),
+        )
+        try:
+            self._bus.send(env)
+        except MessageDenied as exc:
+            return {"status": "denied", "msg_id": env.msg_id,
+                    "category": exc.decision.category}
+        return {"status": "sent", "msg_id": env.msg_id}

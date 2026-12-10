@@ -31,6 +31,10 @@ class TraceEventKind(str, Enum):
     # Crash/disappearance: the child never returned; absence is a fact at the
     # parent (spec v2 Ch.4 section 4), never a clean return.
     CHILD_STALE = "child_stale"
+    # Assignment fencing (kernel/assignment.py): an attempt declared dead, and
+    # a return that arrived from one and therefore settled nothing.
+    ASSIGNMENT_FENCED = "assignment_fenced"
+    ORPHAN_RESULT = "orphan_result"
 
     # context
     CONTEXT_COMPRESSED = "context_compressed"
