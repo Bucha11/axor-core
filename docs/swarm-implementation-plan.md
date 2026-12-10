@@ -783,9 +783,19 @@ of "Tests that fail today" below has one, run in-process.
   - The plane stores the signed spec (only newer versions) and the
     controller's report, carries the boxes in memory, and shows the fleet
     (`#/swarms`: lanes against replicas, breakers, exceptions, inbox, the
-    spec). It verifies no signature and holds no key. Not built: launching
-    and commanding from the UI (both are CLI-signed), the "check before
-    launch" step (pool capacity, invariants on main), cohort comparison.
+    spec). It verifies no signature and holds no key.
+  - Launch and commands from the UI (`#/swarms/new`, a swarm's page): the
+    spec is edited as JSON, checked in the browser against the same rules as
+    `parse_spec` (`frontend/src/swarmSpec.ts`; the signer and hosts check
+    again), and signed with the browser's operator key (WebCrypto Ed25519,
+    non-extractable) over the same tag + JCS bytes core verifies. The page
+    shows the public key to pin with `--operator`. "Check machines" asks the
+    plane which of the spec's hosts, gates and signer are polling their boxes
+    now and how much of the pools' capacity that is. Each lane row signs
+    pause, resume, drain, recycle, quarantine, scale down and stop; tripped
+    breakers get a lift; a revert proposal gets revert and resume queue; a
+    reason is asked for every command and signed with it. Not built: the
+    invariants-on-main pre-check, cohort comparison.
   Tests: `tests/test_swarm_services.py` (axor-wrap: dead host respawn, forged
   orders, a breached controller, selector pause, plane outage), control
   plane `tests/test_swarms_api.py`.
