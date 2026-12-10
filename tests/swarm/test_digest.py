@@ -101,3 +101,14 @@ def test_a_shared_wrong_answer_is_traced_to_where_it_is_true() -> None:
                                           "author": "answers/2#1"}]
     assert trace("params", "bot.util.clean", "text", sources) == [{"source": "main", "sha": "old"}]
     assert trace("params", "bot.util.clean", "made up", sources) == []
+
+
+def test_common_reads_are_what_the_wrong_read_and_the_right_did_not() -> None:
+    from axor_core.swarm.probe import common_reads, questions, right_answers
+
+    assert common_reads([["a", "b", "c"], ["c", "b", "x"]], [["b"]]) == ["c"]
+    assert common_reads([], [["a"]]) == []
+    facts = layer1(SOURCES)
+    asked, expected = questions(facts, seed="s", k=2)
+    got = right_answers(asked, expected, {asked[0]["id"]: expected[asked[0]["id"]]})
+    assert got == [(asked[0]["kind"], asked[0]["subject"])]

@@ -851,9 +851,19 @@ of "Tests that fail today" below has one, run in-process.
   what that agent wrote: the edge the taint graph draws between agents). The
   inbox gets `shared_wrong` with the agents, where it is true and the
   suspected authors; the fleet view offers to quarantine a suspect's slot.
-  Narrower than the plan: the sidecar's per-host read ledgers (phase 3 W2)
-  are not pulled to the gate, so a message or note passed outside git shows
-  as "a source the gate cannot see".
+  What agents read (axor-wrap `swarm/reads.py`): a swarm agent's hook
+  appends each tool call that came back to `$AXOR_SWARM_READS` (only the
+  argument that names a resource). Its host turns those into axor-sentinel
+  resource ids (`derive_identity`: one id per resource whatever tool touched
+  it), drops files inside the agent's own directory, and sends the gate
+  HMAC hashes of the rest with each probe answer, keyed with
+  `AXOR_SWARM_SALT`, which the client's hosts share and the plane never sees.
+  For a shared wrong answer the gate takes what every wrong agent read and
+  no agent right on the same question read (`swarm.probe.common_reads`),
+  asks the first wrong agent's host — gate-signed, by hash — to name up to
+  five, and reports `shared_source` with the resource ids. The plane carries
+  hashes and, for a trace, the named suspects only. Without the salt or
+  axor-sentinel a host reports no reads and the trace stays git-only.
 - Main before launch (§10.3 "invariants hold on main"): the gate runs without
   a spec (`axor-wrap swarm gate --swarm <id>`), checks main's invariants and
   signs `{type: main, main_sha, invariants, invariants_failed}`; it posts that

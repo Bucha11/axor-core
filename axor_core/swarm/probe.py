@@ -87,6 +87,28 @@ def wrong_answers(asked: Iterable[Mapping], expected: Mapping[str, str],
     return out
 
 
+def right_answers(asked: Iterable[Mapping], expected: Mapping[str, str],
+                  answers: Mapping[str, object]) -> list[tuple[str, str]]:
+    """``(kind, subject)`` for each question answered right: what those agents
+    read cannot be where the others' wrong answer came from."""
+    return [(str(q.get("kind")), str(q.get("subject"))) for q in asked
+            if str(q.get("id")) in expected
+            and _norm(str(answers.get(str(q.get("id")), ""))[:ANSWER_MAX])
+            == _norm(expected[str(q.get("id"))])]
+
+
+def common_reads(wrong: Iterable[Iterable[str]], right: Iterable[Iterable[str]]) -> list[str]:
+    """What every agent that gave the wrong answer read and no agent that got
+    it right did — in the first wrong agent's order (most recent last)."""
+    groups = [list(g) for g in wrong]
+    if not groups:
+        return []
+    shared = set(groups[0]).intersection(*map(set, groups[1:]))
+    for g in right:
+        shared -= set(g)
+    return [h for h in groups[0] if h in shared]
+
+
 def answer_in(facts: Mapping, kind: str, subject: str) -> str | None:
     """What layer 1 ``facts`` say the answer is, or None if they cannot say."""
     modules = {n: m for n, m in (facts.get("modules") or {}).items() if not m.get("unparsed")}
@@ -118,5 +140,5 @@ def stale(asked: int, wrong: int) -> bool:
     return asked > 0 and 2 * wrong >= asked
 
 
-__all__ = ["ANSWER_MAX", "PROBE_KINDS", "answer_in", "grade", "questions", "stale", "trace",
-           "wrong_answers"]
+__all__ = ["ANSWER_MAX", "PROBE_KINDS", "answer_in", "common_reads", "grade", "questions",
+           "right_answers", "stale", "trace", "wrong_answers"]
