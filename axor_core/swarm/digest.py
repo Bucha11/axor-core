@@ -17,7 +17,7 @@ code, only its structure.
 from __future__ import annotations
 
 import ast
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 
 from axor_core.kernel.jcs import canonicalize
 
@@ -41,7 +41,59 @@ def _module_name(path: str) -> str:
     return stem.replace("/", ".").removesuffix(".__init__")
 
 
+def _test_defs(tree: ast.Module) -> list[str]:
+    out = []
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) \
+                and node.name.startswith("test"):
+            out.append(node.name)
+        elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+            out += [f"{node.name}.{m.name}" for m in node.body
+                    if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and m.name.startswith("test")]
+    return out
+
+
+def coverage_map(sources: Mapping[str, str], deck_items: Iterable[Mapping] = (), *,
+                 tests_prefix: str = "tests/") -> tuple[dict[str, list[str]], dict[str, int]]:
+    """M6a coverage, from structure only: per module, the tests in test files
+    that import it (``path::name``), and how many deck items name it (an
+    item's ``module`` or ``modules``). A module nobody imports in a test and no
+    deck item names is where a fresh agent should look twice."""
+    modules = {_module_name(p) for p in sources
+               if p.endswith(".py") and not p.startswith(tests_prefix)}
+    tests: dict[str, list[str]] = {}
+    for path in sorted(sources):
+        if not (path.startswith(tests_prefix) and path.endswith(".py")):
+            continue
+        try:
+            tree = ast.parse(sources[path])
+        except SyntaxError:
+            continue
+        names = _test_defs(tree)
+        if not names:
+            continue
+        imported: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported.update(a.name for a in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported.add(node.module)
+                imported.update(f"{node.module}.{a.name}" for a in node.names)
+        for mod in modules:
+            if mod in imported:
+                tests.setdefault(mod, []).extend(f"{path}::{n}" for n in names)
+    deck: dict[str, int] = {}
+    for item in deck_items:
+        named = item.get("modules") if isinstance(item.get("modules"), list) else [item.get("module")]
+        for mod in {str(m) for m in named if m}:
+            if mod in modules:
+                deck[mod] = deck.get(mod, 0) + 1
+    return {m: sorted(v) for m, v in tests.items()}, deck
+
+
 def layer1(sources: Mapping[str, str], *, coverage: Mapping[str, list[str]] | None = None,
+           deck_items: Mapping[str, int] | None = None,
            merges: list[str] | None = None) -> dict:
     """Facts about the code, from the AST. Unparseable files are listed as
     such, not guessed at."""
@@ -86,6 +138,7 @@ def layer1(sources: Mapping[str, str], *, coverage: Mapping[str, list[str]] | No
             mod["used_by"] = sorted(o for o, m in modules.items()
                                     if name in (m.get("depends_on") or ()))
             mod["tests"] = sorted((coverage or {}).get(name, []))
+            mod["deck_items"] = int((deck_items or {}).get(name, 0))
     return {"modules": modules, "merges": list(merges or [])}
 
 
@@ -144,5 +197,6 @@ def digest(facts: Mapping, descriptions: Mapping[str, Mapping] | None = None) ->
     return out
 
 
-__all__ = ["DESCRIPTION_KEYS", "ROLE_MAX", "description_refusal", "digest", "layer1",
+__all__ = ["DESCRIPTION_KEYS", "ROLE_MAX", "coverage_map", "description_refusal", "digest",
+           "layer1",
            "layer1_bytes", "summarizer_input"]

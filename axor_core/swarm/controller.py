@@ -92,6 +92,17 @@ class SwarmController:
         self._record(K.SWARM_COMMAND_APPLIED, command=cmd, by=str(signed.get("pubkey", "")))
         return None
 
+    def recycle_slot(self, slot: str, reason: str) -> str | None:
+        """M6: early recycle on a sampled stale-picture answer. Narrowing, so
+        the controller may decide it; recorded like a command (``by`` names the
+        reason), so replay reconciles it the same way."""
+        cmd = {"command": "recycle", "selector": {"slot": slot}}
+        overrides, refusal = apply_command(self.spec, self.overrides, cmd)
+        if refusal is None:
+            self.overrides = overrides
+            self._record(K.SWARM_COMMAND_APPLIED, command=cmd, by=f"controller: {reason}")
+        return refusal
+
     def agent_spawn(self, labels: Mapping, count: int, *, reason: str = "") -> str:
         """M2: an agent's spawn request never spawns. It is refused, and the
         same request lands in the inbox as a proposal that changes nothing

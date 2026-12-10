@@ -816,7 +816,34 @@ of "Tests that fail today" below has one, run in-process.
   reverting and resuming are operator-signed commands (`halt_merge_queue`,
   `revert {sha}`, `lift_breaker {breaker: merge_queue}`); the gate executes
   the revert. The held-out command runs every `held_out_every` merges and its
-  score goes to the operator's inbox only. Not built: the coverage map.
+  score goes to the operator's inbox only.
+- M6a coverage and the digest's home: `swarm.digest.coverage_map` lists per
+  module the tests in test files that import it and the deck items that name
+  it (`module` / `modules`); layer 1 carries both (`tests`, `deck_items`).
+  The gate builds layer 1 at main on start and after every merge (coverage
+  refreshed every `coverage_every` merges), signs `{type: digest, main_sha,
+  layer1_sha256}` and force-pushes `digest.json` to the `axor/digest` branch
+  of the same remote — the digest stays with the code, never on the plane.
+  Anyone can recompute layer 1 on that sha and check the hash and the
+  signature against the spec's `gate_key`.
+- M10 probes and M6 early recycle: after a merge the controller names its
+  author, its approving reviewers and, every `probe_every` lane merges,
+  `probe_k` lane agents by hash (`probe_sample`); it sends only whom to the
+  gate. The gate asks (`swarm.probe.questions`: which module defines `f`,
+  the parameters of `m.f`, from layer 1 at main, modules the last merge
+  changed first), signs the probe (`type: probe`) and sends it to the agent's
+  host, which checks the gate key and drops `inbox/probe-<id>.json`. The
+  agent writes `outbox/probe-<id>.json`; its host signs the answer
+  (`type: probe_answer`). The gate grades it (half or more wrong, or none:
+  stale) and reports `probe_result`; unanswered probes expire after
+  `probe_wait` steps. A stale answer recycles that slot at once
+  (`SwarmController.recycle_slot`, recorded as a command `by` the controller,
+  so replay reconciles it). `gate_tally` gives `stale_picture_pct` from 10
+  answered probes; cohorts carry `stale_pct`; probe cost (probes, questions,
+  unanswered) is reported per lane, apart from the lane's work. Probe
+  questions name modules and functions and pass through the plane's relay
+  boxes; the code itself does not. Not built: shared wrong answers traced
+  through the taint graph.
 - Main before launch (§10.3 "invariants hold on main"): the gate runs without
   a spec (`axor-wrap swarm gate --swarm <id>`), checks main's invariants and
   signs `{type: main, main_sha, invariants, invariants_failed}`; it posts that
@@ -860,9 +887,12 @@ of "Tests that fail today" below has one, run in-process.
   its signed revert, PRs not signed by their host, reviews from the same
   slot or lane not counting, a request for changes, a quarantine and its
   lift, the gate before launch (main signed, spec taken from the plane),
-  cohorts in the controller's report and the deck breaker with its lift.
+  cohorts in the controller's report and the deck breaker with its lift, the
+  signed digest on its branch with coverage, probes graded right, wrong and
+  unanswered.
   `tests/test_swarm_services.py` covers the host signing an outbox and
-  the controller asking a reviewer that is not the author.
+  the controller asking a reviewer that is not the author, and a probe from
+  merge to agent and back, with a stale answer recycling the slot.
 - Replay: the controller records each tick's inputs (`swarm_tick`), each spec
   version and each applied command; `swarm.controller.replay` re-decides every
   tick and reports any `slot_*` event it does not reproduce.

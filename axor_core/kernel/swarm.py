@@ -593,6 +593,7 @@ def breaker_trips(spec: SwarmSpec, stats: Mapping[str, Mapping[str, int]],
 
 GATE_STATS_MIN_PRS = 20      # a lane's rates mean nothing below this many PRs
 COHORT_MIN_PRS = 50          # §10.4: no conclusion below this many PRs per cohort
+STALE_MIN_PROBES = 10        # a lane's stale-picture rate means nothing below this
 NOT_BEATING = "gate: does not beat main on the lane's deck"
 
 
@@ -601,17 +602,17 @@ def gate_tally(events: Iterable[Mapping], *, now: int, window: int = 3600,
                lanes: Iterable[str] = ()) -> dict[str, dict[str, int]]:
     """M9: a lane's breaker inputs from what the gate reported, over the last
     ``window`` seconds. ``events`` are ``{ts, kind: gate_result | merged |
-    revert_proposal, lane, verdict, refusal, base_sha}``; a result without
+    revert_proposal | probe_result, lane, verdict, refusal, base_sha, stale}``; a result without
     ``base_sha`` (refused before the gate ran it, as a quarantined author's)
     is not counted. Rates are only given from
     ``min_prs`` PRs on, so a lane's first three refusals trip nothing."""
-    rows: dict[str, dict] = {name: {"prs": 0, "refused": 0, "not_beating": 0, "broken": 0}
-                             for name in lanes}
+    blank = {"prs": 0, "refused": 0, "not_beating": 0, "broken": 0, "probes": 0, "stale": 0}
+    rows: dict[str, dict] = {name: dict(blank) for name in lanes}
     last_merge: dict[str, int] = {}
     for e in events:
         lane = str(e.get("lane") or "")
         ts = int(e.get("ts", 0))
-        row = rows.setdefault(lane, {"prs": 0, "refused": 0, "not_beating": 0, "broken": 0})
+        row = rows.setdefault(lane, dict(blank))
         if e.get("kind") == "merged":
             last_merge[lane] = max(last_merge.get(lane, 0), ts)
         if ts < now - window:
@@ -623,6 +624,9 @@ def gate_tally(events: Iterable[Mapping], *, now: int, window: int = 3600,
                 row["not_beating"] += e.get("refusal") == NOT_BEATING
         elif e.get("kind") == "revert_proposal":
             row["broken"] += 1
+        elif e.get("kind") == "probe_result" and not e.get("unanswered"):
+            row["probes"] += 1
+            row["stale"] += bool(e.get("stale"))
     out: dict[str, dict[str, int]] = {}
     for lane, row in rows.items():
         stats = {"broken_main": row["broken"],
@@ -630,6 +634,8 @@ def gate_tally(events: Iterable[Mapping], *, now: int, window: int = 3600,
         if row["prs"] >= min_prs:
             stats["gate_refusal_pct"] = 100 * row["refused"] // row["prs"]
             stats["false_beats_main"] = 100 * row["not_beating"] // row["prs"]
+        if row["probes"] >= STALE_MIN_PROBES:
+            stats["stale_picture_pct"] = 100 * row["stale"] // row["probes"]
         out[lane] = stats
     return out
 
@@ -644,11 +650,16 @@ def cohort_compare(events: Iterable[Mapping],
     differ by more than two standard errors."""
     lanes: dict[str, dict[str, dict]] = {}
     for e in events:
-        if e.get("kind") not in ("gate_result", "merged") or not e.get("template") \
+        if e.get("kind") not in ("gate_result", "merged", "probe_result") or not e.get("template") \
                 or (e["kind"] == "gate_result" and not e.get("base_sha")):
             continue
         c = lanes.setdefault(str(e.get("lane") or ""), {}).setdefault(str(e["template"]), {
-            "prs": 0, "passed": 0, "merged": 0, "false_claims": 0})
+            "prs": 0, "passed": 0, "merged": 0, "false_claims": 0, "probes": 0, "stale": 0})
+        if e["kind"] == "probe_result":
+            if not e.get("unanswered"):
+                c["probes"] += 1
+                c["stale"] += bool(e.get("stale"))
+            continue
         if e["kind"] == "merged":
             c["merged"] += 1
             continue
@@ -660,6 +671,7 @@ def cohort_compare(events: Iterable[Mapping],
         for version, c in cohorts.items():
             c["gate_pass_pct"] = 100 * c["passed"] // c["prs"] if c["prs"] else None
             c["false_claim_pct"] = 100 * c["false_claims"] // c["prs"] if c["prs"] else None
+            c["stale_pct"] = 100 * c["stale"] // c["probes"] if c["probes"] else None
             spent = (tokens or {}).get(lane, {}).get(version)
             c["tokens"] = spent
             c["tokens_per_merge"] = spent // c["merged"] if spent is not None and c["merged"] \
@@ -852,6 +864,7 @@ __all__ = [
     "REVIEW_MODES",
     "REVIEW_VERDICTS",
     "SELECTOR_KEYS",
+    "STALE_MIN_PROBES",
     "SWARM_COMMANDS",
     "Decision",
     "Lane",

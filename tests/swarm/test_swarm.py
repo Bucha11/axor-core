@@ -457,3 +457,20 @@ def test_deck_divergence_is_deck_growth_minus_held_out_growth() -> None:
     assert deck_divergence([(10, 50)]) is None
     assert deck_divergence([(10, 50), (20, 50)]) == 100          # deck doubled, held-out flat
     assert deck_divergence([(10, 50), (20, 100)]) == 0           # both doubled
+
+
+def test_stale_answers_trip_the_lane_and_recycle_the_slot_replayably() -> None:
+    probes = [{"ts": 1000, "kind": "probe_result", "lane": "a", "template": "v1",
+               "stale": i < 4} for i in range(10)]
+    probes.append({"ts": 1000, "kind": "probe_result", "lane": "a", "unanswered": True})
+    assert gate_tally(probes, now=1000)["a"]["stale_picture_pct"] == 40
+    assert "stale_picture_pct" not in gate_tally(probes[:5], now=1000)["a"]
+    assert cohort_compare(probes)["a"]["cohorts"]["v1"]["stale_pct"] == 40
+    ctl = SwarmController(TRUST, _spec(), grace=10)
+    ctl.tick(0)
+    slot = ctl.slots[0]
+    assert ctl.recycle_slot(slot.key, "stale picture") is None
+    ctl.tick(1, _beats(ctl))
+    assert any(e["kind"] == "slot_recycle" and e["payload"]["slot"] == slot.index
+               for e in ctl.events)
+    assert replay(ctl.events, grace=10) == []
