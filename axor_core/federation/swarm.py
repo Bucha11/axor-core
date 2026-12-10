@@ -32,6 +32,7 @@ SPEC_TAG = b"axor-swarm-spec\n"
 SWARM_COMMAND_TAG = b"axor-swarm-command\n"
 GATE_TAG = b"axor-swarm-gate\n"
 ORDER_TAG = b"axor-swarm-order\n"
+HOST_TAG = b"axor-swarm-host\n"
 
 
 def signed_bytes(tag: bytes, document: Mapping) -> bytes:
@@ -75,6 +76,21 @@ class SwarmTrust:
         except Exception:  # noqa: BLE001 - an unusable pinned key verifies nothing
             return None
         return self._verify(keys, GATE_TAG, signed)
+
+
+def host_doc(trust: SwarmTrust, signed: Mapping, spec: SwarmSpec) -> dict | None:
+    """What a host announced for one of its agents (a PR, a review), if the
+    key pinned for that host in the spec signed it."""
+    doc = signed.get("doc")
+    host = doc.get("host") if isinstance(doc, Mapping) else None
+    key = spec.host_keys.get(str(host)) if host else None
+    if key is None or str(signed.get("pubkey", "")).lower() != key:
+        return None
+    try:
+        keys = {key: trust.verifier_for(key)}
+    except Exception:  # noqa: BLE001 - an unusable pinned key verifies nothing
+        return None
+    return trust._verify(keys, HOST_TAG, signed)
 
 
 def addressed(trust: SwarmTrust, signed_command: Mapping, spawn_labels: Mapping) -> dict | None:
@@ -141,5 +157,17 @@ def pinned(keys: Iterable[tuple[str, Verifier]]) -> dict[str, Verifier]:
     return {k.lower(): v for k, v in keys}
 
 
-__all__ = ["GATE_TAG", "ORDER_TAG", "SPEC_TAG", "SWARM_COMMAND_TAG", "SwarmSigner",
-           "SwarmTrust", "addressed", "pinned", "sign", "signed_bytes"]
+__all__ = [
+    "GATE_TAG",
+    "HOST_TAG",
+    "ORDER_TAG",
+    "SPEC_TAG",
+    "SWARM_COMMAND_TAG",
+    "SwarmSigner",
+    "SwarmTrust",
+    "addressed",
+    "host_doc",
+    "pinned",
+    "sign",
+    "signed_bytes",
+]

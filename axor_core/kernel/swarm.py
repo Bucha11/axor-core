@@ -23,6 +23,7 @@ from fnmatch import fnmatchcase
 # Keys a command may only lower (protocol §3 lattice, extended for swarms).
 DECREASE_ONLY = ("replicas", "open_prs", "usd_per_hour")
 ROUTE_MODES = ("continuous", "checkpoint")
+REVIEW_MODES = ("any", "other_lane")
 
 
 class SpecError(ValueError):
@@ -52,6 +53,7 @@ class Lane:
     # optional M12 cohort: a share of the lane's slots runs another template version
     cohort_version: str | None = None
     cohort_share: int = 0         # percent, 0..100
+    review: str = "any"           # who may review its PRs: any | other_lane
 
 
 @dataclass(frozen=True)
@@ -89,6 +91,10 @@ class SwarmSpec:
     lease_ttl: int
     gate_key: str                 # M13: the gate runner's pinned public key
     breakers: Mapping[str, int] = field(default_factory=dict)  # M9 thresholds
+    # each host's public key: it signs what its agents announce (a PR, a
+    # review), so authorship comes from the spawn, not from the agent's word
+    host_keys: Mapping[str, str] = field(default_factory=dict)
+    reviews_required: int = 0
 
     def lane(self, name: str) -> Lane | None:
         return next((ln for ln in self.lanes if ln.name == name), None)
@@ -137,8 +143,12 @@ def parse_spec(doc: Mapping) -> SwarmSpec:
         cohort = raw.get("cohort_version")
         if cohort is not None and not isinstance(cohort, str):
             raise SpecError("'cohort_version' must be a string")
+        review = raw.get("review", "any")
+        if review not in REVIEW_MODES:
+            raise SpecError(f"'review' must be one of {REVIEW_MODES}")
         lanes.append(Lane(_str(raw, "name"), _int(raw, "replicas"), str(raw.get("focus", "")),
-                          _int(raw, "open_prs", default=0), cohort, share if cohort else 0))
+                          _int(raw, "open_prs", default=0), cohort, share if cohort else 0,
+                          str(review)))
     if not lanes:
         raise SpecError("a swarm has at least one lane")
     if len({ln.name for ln in lanes}) != len(lanes):
@@ -180,7 +190,24 @@ def parse_spec(doc: Mapping) -> SwarmSpec:
         lease_ttl=_int(doc, "lease_ttl", minimum=1, default=300),
         gate_key=_str(doc, "gate_key"),
         breakers={str(k): _int(breakers, k) for k in breakers},
+        host_keys=_host_keys(doc, pools),
+        reviews_required=_int(doc, "reviews_required", default=0),
     )
+
+
+def _host_keys(doc: Mapping, pools: list[Pool]) -> dict[str, str]:
+    keys = doc.get("host_keys") or {}
+    if not isinstance(keys, Mapping):
+        raise SpecError("'host_keys' maps a pool host to its public key")
+    hosts = {h for p in pools for h in p.hosts}
+    out = {}
+    for host, key in keys.items():
+        if host not in hosts:
+            raise SpecError(f"host_keys: '{host}' is in none of the pools")
+        if not isinstance(key, str) or len(key) != 64:
+            raise SpecError(f"host_keys.{host}: a 64-hex-char public key")
+        out[str(host)] = key.lower()
+    return out
 
 
 def spec_transition_refusal(current: SwarmSpec | None, new: SwarmSpec) -> str | None:
@@ -323,9 +350,11 @@ def apply_command(spec: SwarmSpec, ov: Overrides,
     if name == "recycle":
         return replace(ov, recycle=(*ov.recycle, key)), None
     if name == "resume":
-        # lifts a pause it names exactly; never a stop, drain or quarantine
+        # lifts a pause it names exactly — or, said outright with
+        # ``lift: quarantine``, a quarantine; never a stop or a drain
+        lifted = "quarantine" if command.get("lift") == "quarantine" else "pause"
         return replace(ov, flags=tuple(f for f in ov.flags
-                                       if not (f[0] == "pause" and f[1] == key))), None
+                                       if not (f[0] == lifted and f[1] == key))), None
     return replace(ov, flags=(*ov.flags, (name, key))), None
 
 
@@ -598,6 +627,43 @@ def gate_refusal(result: Mapping, *, main_sha: str,
     return None
 
 
+# ── M7: reviews ───────────────────────────────────────────────────────────────
+
+REVIEW_VERDICTS = ("approve", "request_changes")
+
+
+def review_refusal(review: Mapping, *, pr: str, head_sha: str, author: Mapping,
+                   mode: str) -> str | None:
+    """Whether a host-signed review counts for a PR. ``author`` and the
+    review's ``labels`` are spawn labels, as the hosts that started each
+    agent signed them — never what an agent says about itself."""
+    if review.get("pr") != pr or review.get("head_sha") != head_sha:
+        return "review: for another PR or another head"
+    if review.get("verdict") not in REVIEW_VERDICTS:
+        return "review: the verdict is approve or request_changes"
+    labels = review.get("labels") or {}
+    if review.get("agent") == author.get("agent") or labels.get("slot") == author.get("slot"):
+        return "review: an author does not review their own PR"
+    if mode == "other_lane" and labels.get("lane") == author.get("lane"):
+        return "review: this lane's PRs are reviewed from another lane"
+    return None
+
+
+def review_count(reviews: Iterable[Mapping], *, pr: str, head_sha: str, author: Mapping,
+                 mode: str) -> tuple[int, bool]:
+    """(distinct approving reviewers, whether anyone asked for changes)."""
+    approvers: set[str] = set()
+    changes = False
+    for r in reviews:
+        if review_refusal(r, pr=pr, head_sha=head_sha, author=author, mode=mode) is not None:
+            continue
+        if r["verdict"] == "approve":
+            approvers.add(str((r.get("labels") or {}).get("slot") or r.get("agent")))
+        else:
+            changes = True
+    return len(approvers), changes
+
+
 # ── M13: the client-side signer's rule ────────────────────────────────────────
 
 PLANE_STALE = 30     # seconds without the plane before the signer calls it unreachable
@@ -680,10 +746,40 @@ def lane_aggregate(heartbeats: Iterable[Mapping]) -> tuple[dict[str, dict], list
 
 
 __all__ = [
-    "BREAKERS", "DECREASE_ONLY", "SELECTOR_KEYS", "SWARM_COMMANDS", "Decision", "Lane",
-    "Lifetime", "Overrides", "Pool", "Slot", "SpecError", "SwarmSpec", "agent_spawn_refusal",
-    "apply_command", "apply_decisions", "breaker_trips", "cohort_of", "effective_open_prs",
-    "effective_replicas", "gate_refusal", "labels_match", "lane_aggregate", "lifetime_reason",
-    "observe", "order_refusal", "parse_spec", "place", "probe_sample", "proposal", "reconcile",
-    "selector_refusal", "spec_transition_refusal",
+    "BREAKERS",
+    "DECREASE_ONLY",
+    "REVIEW_MODES",
+    "REVIEW_VERDICTS",
+    "SELECTOR_KEYS",
+    "SWARM_COMMANDS",
+    "Decision",
+    "Lane",
+    "Lifetime",
+    "Overrides",
+    "Pool",
+    "Slot",
+    "SpecError",
+    "SwarmSpec",
+    "agent_spawn_refusal",
+    "apply_command",
+    "apply_decisions",
+    "breaker_trips",
+    "cohort_of",
+    "effective_open_prs",
+    "effective_replicas",
+    "gate_refusal",
+    "labels_match",
+    "lane_aggregate",
+    "lifetime_reason",
+    "observe",
+    "order_refusal",
+    "parse_spec",
+    "place",
+    "probe_sample",
+    "proposal",
+    "reconcile",
+    "review_count",
+    "review_refusal",
+    "selector_refusal",
+    "spec_transition_refusal",
 ]

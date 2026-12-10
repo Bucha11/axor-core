@@ -816,12 +816,28 @@ of "Tests that fail today" below has one, run in-process.
   reverting and resuming are operator-signed commands (`halt_merge_queue`,
   `revert {sha}`, `lift_breaker {breaker: merge_queue}`); the gate executes
   the revert. The held-out command runs every `held_out_every` merges and its
-  score goes to the operator's inbox only. Not built: reviews (the gate
-  requires none), coverage and the deck/held-out divergence breaker.
+  score goes to the operator's inbox only. Not built: coverage and the
+  deck/held-out divergence breaker.
+- M7 reviews and M5 quarantine at the gate: a PR or review counts only if the
+  agent's host signed it (`HOST_TAG`, key pinned in the spec's `host_keys`)
+  with the labels it spawned the agent with — the agent writes
+  `outbox/pr-*.json` or `outbox/review-*.json`, the host adds who it is.
+  With `reviews_required` > 0 a PR that passes everything else is parked and
+  the controller asks reviewers, picked by hash among live slots other than
+  the author's (another lane when the lane says `review: other_lane`); their
+  hosts drop `inbox/review-<pr>.json`. `review_count` counts distinct
+  approving slots for the announced head; one `request_changes` refuses. A
+  quarantined agent's new PRs are refused at the gate (and not announced by
+  its host); a plain `resume` does not lift it, `resume {lift: quarantine}`
+  does. The fleet view shows quarantined and paused lanes and offers
+  "lift quarantine".
   Tests: axor-wrap `tests/test_swarm_gate.py` on a real git remote — two PRs
   that break together, not beating main, weakened tests, deck rules, an
   agent's own "passed" file, forged merge orders, a post-merge failure and
-  its signed revert.
+  its signed revert, PRs not signed by their host, reviews from the same
+  slot or lane not counting, a request for changes, a quarantine and its
+  lift. `tests/test_swarm_services.py` covers the host signing an outbox and
+  the controller asking a reviewer that is not the author.
 - Replay: the controller records each tick's inputs (`swarm_tick`), each spec
   version and each applied command; `swarm.controller.replay` re-decides every
   tick and reports any `slot_*` event it does not reproduce.

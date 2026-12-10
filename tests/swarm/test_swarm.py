@@ -364,3 +364,40 @@ def test_probes_cohorts_and_aggregates_are_deterministic() -> None:
     aggs, exc = lane_aggregate([{"lane": "a", "tokens": 5}, {"lane": "a", "level": "LOCKED"}])
     assert aggs["a"]["agents"] == 2 and aggs["a"]["levels"] == {"NORMAL": 1, "LOCKED": 1}
     assert exc == [{"lane": "a", "level": "LOCKED"}]
+
+
+# ── M7 reviews, M5 quarantine ─────────────────────────────────────────────────
+
+def test_host_keys_must_name_pool_hosts_and_reviews_count_only_others() -> None:
+    from axor_core.kernel.swarm import review_count
+
+    with pytest.raises(SpecError):
+        parse_spec(_doc(host_keys={"gate1": "ab" * 32}))
+    with pytest.raises(SpecError):
+        parse_spec(_doc(lanes=[{"name": "a", "replicas": 1, "review": "self"}]))
+    spec = parse_spec(_doc(host_keys={"h1": "AB" * 32}, reviews_required=2))
+    assert spec.host_keys == {"h1": "ab" * 32} and spec.reviews_required == 2
+    author = {"agent": "answers/0#1", "slot": "answers/0", "lane": "answers"}
+
+    def r(agent: str, lane: str, verdict: str = "approve", head: str = "s1") -> dict:
+        return {"pr": "p", "head_sha": head, "verdict": verdict, "agent": agent,
+                "labels": {"slot": agent.split("#")[0], "lane": lane}}
+
+    reviews = [r("answers/0#1", "answers"),            # the author
+               r("answers/0#2", "answers"),            # the author's slot, next attempt
+               r("answers/1#1", "answers"), r("answers/1#1", "answers"),   # counted once
+               r("safety/0#1", "safety"), r("safety/1#1", "safety", head="old")]
+    assert review_count(reviews, pr="p", head_sha="s1", author=author, mode="any") == (2, False)
+    assert review_count(reviews, pr="p", head_sha="s1", author=author, mode="other_lane") == (1, False)
+    assert review_count([*reviews, r("safety/2#1", "safety", "request_changes")], pr="p",
+                        head_sha="s1", author=author, mode="any") == (2, True)
+
+
+def test_resume_lifts_a_quarantine_only_when_it_says_so() -> None:
+    spec = parse_spec(_doc())
+    ov, _ = apply_command(spec, Overrides(), {"command": "quarantine", "selector": {"lane": "safety"}})
+    ov, _ = apply_command(spec, ov, {"command": "resume", "selector": {"lane": "safety"}})
+    assert ov.flagged("quarantine", {"lane": "safety"})
+    ov, _ = apply_command(spec, ov, {"command": "resume", "selector": {"lane": "safety"},
+                                     "lift": "quarantine"})
+    assert not ov.flagged("quarantine", {"lane": "safety"})
