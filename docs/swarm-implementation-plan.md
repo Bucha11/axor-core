@@ -230,9 +230,13 @@ through the swarm — the taint graph shows which node it started from.
   `tool_result_matches`. Built on `check_audit`'s claim-vs-observed comparison and E3's
   parent-run evals. Evaluated by the parent when a node reports the gate, and as the
   C1 backstop.
-  - **Clean checkout.** Every predicate runs on a fresh checkout of the named commit
-    in a sandbox the swarm's nodes cannot write, never in a node's workspace: a node
-    must not be able to shape the environment that checks it.
+  - **Gate runner, not the parent and not the node's host.** Predicates run in a
+    separate gate runner with its own key: another OS user or container on one
+    machine, separate machines (`gate_pool`) in a fleet. It fetches the named commit
+    by sha from the repository, never from a node's workspace, and emits a signed
+    result `{head_sha, base_sha, route_or_spec_hash, deck_hash, checks, verdict}`.
+    A gate is reached only on that record; a "passed" written by anyone else — the
+    node, its host daemon, the parent agent, the controller — is a claim.
   - **No held-out set required.** `tests_pass` defaults to also asserting
     `tests_not_weakened(base)`: no existing test removed, skipped or with fewer
     assertions than at the base commit. A held-out set from policy is added when the
@@ -256,8 +260,10 @@ through the swarm — the taint graph shows which node it started from.
 - **C5 — cross-node consistency.** At a gate, the same C3 question to every live node;
   disagreement and shared-wrong answers are facts on the gate; shared-wrong answers walk
   the taint graph back to the first node that held them.
-- **C6 — gate digest.** When a gate is reached, the parent writes a digest of what was
-  **verified** at it (C2's observed facts, with their roots) and hands it to nodes
+- **C6 — gate digest.** When a gate is reached, the gate runner (code, no model)
+  builds a digest of deterministic facts only: its signed check results, the gate's
+  bound outputs, changed files. Anything a model wrote — PR text, commit messages, a
+  node's summary of where logic lives — is tainted data, not a digest fact and hands it to nodes
   starting the next leg and to nodes whose context lags. A node starts from checked
   facts instead of re-reading the repository or the chat history. The digest is an
   ordinary bus message from the parent node (Ch.1 intra edge, carried labels per
@@ -427,13 +433,17 @@ Product behaviour and UI: control-plane `swarm-fleet-v0.1.md`.
   M1 spec versions.
 - **M6 — recycle instead of repair.** Agent lifetime limits (turns, hours, tokens);
   early recycle on a sampled stale-picture answer or a lane breaker. A fresh agent
-  starts from the lane digest: verified merge facts written by the controller from
-  gate events (C6 at lane scale), never from the agent-written lane doc.
-- **M7 — continuous route.** Merge gate on every PR, on the post-rebase commit in a
-  clean checkout: invariants, tests pass and not weakened, `beats_main` on the lane's
+  starts from the lane digest, built deterministically by the gate runner: main's
+  module tree at the current sha (paths and top-level names from parsing), the lane's
+  last N merges (sha, PR, files, gate numbers), the lane's open PRs (number, slot,
+  files). PR titles, commit messages and the lane doc are agent-written, tainted, and
+  excluded; no model-written summary in v1.
+- **M7 — continuous route.** Merge gate on every PR, run by the gate runner on the
+  post-rebase commit fetched by sha: invariants, tests pass and not weakened, `beats_main` on the lane's
   deck, then review counts. Merge queue merges one at a time; post-merge failure halts
-  the queue and proposes a revert. Milestones on a held-out set run by the controller,
-  not visible to the swarm.
+  the queue and proposes a revert. The merge itself is executed by the gate runner,
+  the only holder of push rights to main. Milestones on a held-out set that lives and
+  runs only on the gate runner, not visible to the swarm or to us.
 - **M8 — the swarm-written deck.** Deck changes only in deck-only PRs with their own
   gate (add-only without an operator signature); every deck item carries its author
   and lane; periodic held-out runs flag deck/held-out divergence as likely
@@ -456,13 +466,16 @@ Product behaviour and UI: control-plane `swarm-fleet-v0.1.md`.
   cloud; the federation key, all agents, code, gate checks and merges stay with the
   client. Every effect the controller wants is an order the client's `axor signer`
   signs only if it fits the operator-signed spec: spawn within `replicas`, pools and
-  template version; leases only to agents it signed a spawn for; merge only of a
-  commit whose client-side gate passed; lane digest only from gate events. A bare KMS
+  template version, never on a `gate_pool` host; leases only to agents it signed a
+  spawn for; merge only on a gate result signed by the gate runner key pinned in the
+  spec, with `base_sha` equal to current main. A bare KMS
   would sign anything, so the signer always fronts it. Our outage: the signer renews
   leases of running agents up to `offline_grace`, signs no new spawns or merges.
   Hosts run `axor-wrap host` and talk over the remote-sessions relay (outbound only).
-  Tests: a controller order to spawn beyond `replicas`, on a host outside the pools,
-  or to merge a commit with no passing gate is refused and logged; with the plane
+  Tests: a controller order to spawn beyond `replicas`, on a host outside the pools
+  or on a gate host, or to merge with a "passed" not signed by the gate runner key
+  (e.g. written by an agent's host daemon) is refused and logged; an agent that
+  rewrites its local test output still fails the gate; with the plane
   unreachable, running agents keep effects until `offline_grace`, then lose them,
   and no new slot starts.
 - **M12 — cohorts.** A template version rolls out to a random share of a lane's slots;
