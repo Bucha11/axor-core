@@ -18,11 +18,16 @@ from axor_core.federation.swarm import (
     sign,
 )
 from axor_core.kernel.swarm import (
+    NOT_BEATING,
     Overrides,
     SpecError,
     apply_command,
+    breaker_trips,
+    cohort_compare,
     cohort_of,
+    deck_divergence,
     gate_refusal,
+    gate_tally,
     lane_aggregate,
     parse_spec,
     probe_sample,
@@ -401,3 +406,54 @@ def test_resume_lifts_a_quarantine_only_when_it_says_so() -> None:
     ov, _ = apply_command(spec, ov, {"command": "resume", "selector": {"lane": "safety"},
                                      "lift": "quarantine"})
     assert not ov.flagged("quarantine", {"lane": "safety"})
+
+
+# ── M9 breaker inputs, M12 cohorts, M8 deck divergence ────────────────────────
+
+def _results(lane: str, template: str, passed: int, refused: int, *, ts: int = 1000,
+             refusal: str = "gate: tests failed") -> list[dict]:
+    ok = [{"ts": ts, "kind": "gate_result", "lane": lane, "template": template,
+           "verdict": "pass", "base_sha": "m"}] * passed
+    bad = [{"ts": ts, "kind": "gate_result", "lane": lane, "template": template,
+            "verdict": "fail", "refusal": refusal, "base_sha": "m"}] * refused
+    return ok + bad
+
+
+def test_gate_tally_gives_rates_only_from_enough_prs_and_only_in_the_window() -> None:
+    few = gate_tally(_results("a", "v1", 1, 3), now=1000)
+    assert "gate_refusal_pct" not in few["a"]
+    unrun = [{"ts": 1000, "kind": "gate_result", "lane": "a", "verdict": "fail"}] * 30
+    assert "gate_refusal_pct" not in gate_tally(unrun, now=1000)["a"]
+    events = (_results("a", "v1", 5, 10, refusal=NOT_BEATING) + _results("a", "v1", 0, 5)
+              + _results("a", "v1", 0, 50, ts=-5000)            # older than the hour
+              + [{"ts": 900, "kind": "merged", "lane": "a"},
+                 {"ts": 950, "kind": "revert_proposal", "lane": "a"}])
+    stats = gate_tally(events, now=1000 + 7200, window=3600 * 3)
+    assert stats["a"] == {"gate_refusal_pct": 75, "false_beats_main": 50, "broken_main": 1,
+                          "no_progress_hours": 2}
+    # the breakers read them as they are
+    spec = parse_spec(_doc(breakers={"gate_refusal_pct": 60}))
+    assert breaker_trips(spec, stats) == [("a", "gate_refusal_pct", 75, 60)]
+    # a lane that never merged has made no progress since the swarm started
+    idle = gate_tally([], now=4 * 3600, started=0, lanes=["b"])
+    assert idle == {"b": {"broken_main": 0, "no_progress_hours": 4}}
+
+
+def test_cohorts_have_no_verdict_below_fifty_prs_each_then_compare_pass_rates() -> None:
+    early = cohort_compare(_results("a", "v1", 10, 10) + _results("a", "v2", 15, 5))
+    assert early["a"]["conclusive"] is False and early["a"]["verdict"] is None
+    assert early["a"]["cohorts"]["v2"]["gate_pass_pct"] == 75
+    merged = [{"kind": "merged", "lane": "a", "template": "v2"}] * 4
+    later = cohort_compare(_results("a", "v1", 25, 35) + _results("a", "v2", 45, 15) + merged,
+                           {"a": {"v2": 4000}})
+    assert later["a"]["conclusive"] is True
+    assert later["a"]["verdict"] == "v2 passes the gate more often than v1"
+    assert later["a"]["cohorts"]["v2"]["tokens_per_merge"] == 1000
+    same = cohort_compare(_results("a", "v1", 30, 30) + _results("a", "v2", 31, 29))
+    assert same["a"]["verdict"] == "no clear difference"
+
+
+def test_deck_divergence_is_deck_growth_minus_held_out_growth() -> None:
+    assert deck_divergence([(10, 50)]) is None
+    assert deck_divergence([(10, 50), (20, 50)]) == 100          # deck doubled, held-out flat
+    assert deck_divergence([(10, 50), (20, 100)]) == 0           # both doubled

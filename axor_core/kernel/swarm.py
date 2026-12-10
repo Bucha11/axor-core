@@ -591,6 +591,104 @@ def breaker_trips(spec: SwarmSpec, stats: Mapping[str, Mapping[str, int]],
     return out
 
 
+GATE_STATS_MIN_PRS = 20      # a lane's rates mean nothing below this many PRs
+COHORT_MIN_PRS = 50          # §10.4: no conclusion below this many PRs per cohort
+NOT_BEATING = "gate: does not beat main on the lane's deck"
+
+
+def gate_tally(events: Iterable[Mapping], *, now: int, window: int = 3600,
+               started: int = 0, min_prs: int = GATE_STATS_MIN_PRS,
+               lanes: Iterable[str] = ()) -> dict[str, dict[str, int]]:
+    """M9: a lane's breaker inputs from what the gate reported, over the last
+    ``window`` seconds. ``events`` are ``{ts, kind: gate_result | merged |
+    revert_proposal, lane, verdict, refusal, base_sha}``; a result without
+    ``base_sha`` (refused before the gate ran it, as a quarantined author's)
+    is not counted. Rates are only given from
+    ``min_prs`` PRs on, so a lane's first three refusals trip nothing."""
+    rows: dict[str, dict] = {name: {"prs": 0, "refused": 0, "not_beating": 0, "broken": 0}
+                             for name in lanes}
+    last_merge: dict[str, int] = {}
+    for e in events:
+        lane = str(e.get("lane") or "")
+        ts = int(e.get("ts", 0))
+        row = rows.setdefault(lane, {"prs": 0, "refused": 0, "not_beating": 0, "broken": 0})
+        if e.get("kind") == "merged":
+            last_merge[lane] = max(last_merge.get(lane, 0), ts)
+        if ts < now - window:
+            continue
+        if e.get("kind") == "gate_result" and e.get("base_sha"):   # the gate ran it
+            row["prs"] += 1
+            if e.get("verdict") != "pass":
+                row["refused"] += 1
+                row["not_beating"] += e.get("refusal") == NOT_BEATING
+        elif e.get("kind") == "revert_proposal":
+            row["broken"] += 1
+    out: dict[str, dict[str, int]] = {}
+    for lane, row in rows.items():
+        stats = {"broken_main": row["broken"],
+                 "no_progress_hours": (now - max(last_merge.get(lane, 0), started)) // 3600}
+        if row["prs"] >= min_prs:
+            stats["gate_refusal_pct"] = 100 * row["refused"] // row["prs"]
+            stats["false_beats_main"] = 100 * row["not_beating"] // row["prs"]
+        out[lane] = stats
+    return out
+
+
+def cohort_compare(events: Iterable[Mapping],
+                   tokens: Mapping[str, Mapping[str, int]] | None = None, *,
+                   min_prs: int = COHORT_MIN_PRS) -> dict[str, dict]:
+    """M12: the template versions of each lane side by side — same lane, same
+    period, same deck. ``events`` as in :func:`gate_tally` plus ``template``;
+    ``tokens`` per lane, per template version. A lane is ``conclusive`` only when every
+    cohort has ``min_prs``; then ``verdict`` says whether the gate pass rates
+    differ by more than two standard errors."""
+    lanes: dict[str, dict[str, dict]] = {}
+    for e in events:
+        if e.get("kind") not in ("gate_result", "merged") or not e.get("template") \
+                or (e["kind"] == "gate_result" and not e.get("base_sha")):
+            continue
+        c = lanes.setdefault(str(e.get("lane") or ""), {}).setdefault(str(e["template"]), {
+            "prs": 0, "passed": 0, "merged": 0, "false_claims": 0})
+        if e["kind"] == "merged":
+            c["merged"] += 1
+            continue
+        c["prs"] += 1
+        c["passed"] += e.get("verdict") == "pass"
+        c["false_claims"] += e.get("refusal") == NOT_BEATING
+    out: dict[str, dict] = {}
+    for lane, cohorts in lanes.items():
+        for version, c in cohorts.items():
+            c["gate_pass_pct"] = 100 * c["passed"] // c["prs"] if c["prs"] else None
+            c["false_claim_pct"] = 100 * c["false_claims"] // c["prs"] if c["prs"] else None
+            spent = (tokens or {}).get(lane, {}).get(version)
+            c["tokens"] = spent
+            c["tokens_per_merge"] = spent // c["merged"] if spent is not None and c["merged"] \
+                else None
+        entry: dict = {"cohorts": cohorts, "conclusive": False, "verdict": None}
+        if len(cohorts) >= 2 and all(c["prs"] >= min_prs for c in cohorts.values()):
+            entry["conclusive"] = True
+            (a, ca), (b, cb) = sorted(cohorts.items(), key=lambda kv: -kv[1]["passed"] / kv[1]["prs"])[:2]
+            pa, pb = ca["passed"] / ca["prs"], cb["passed"] / cb["prs"]
+            pool = (ca["passed"] + cb["passed"]) / (ca["prs"] + cb["prs"])
+            se = (pool * (1 - pool) * (1 / ca["prs"] + 1 / cb["prs"])) ** 0.5
+            entry["verdict"] = (f"{a} passes the gate more often than {b}"
+                                if se and pa - pb > 2 * se else "no clear difference")
+        out[lane] = entry
+    return out
+
+
+def deck_divergence(history: Sequence[tuple[int, int]]) -> int | None:
+    """M8: how far the lane's deck ran ahead of the held-out set, in
+    percentage points of growth since the first milestone in ``history``
+    (``(deck score on main, held-out score)`` at each milestone, oldest
+    first). A deck that climbs while the held-out set stands still is the
+    swarm grading itself."""
+    if len(history) < 2:
+        return None
+    (d0, h0), (d1, h1) = history[0], history[-1]
+    return 100 * (d1 - d0) // max(abs(d0), 1) - 100 * (h1 - h0) // max(abs(h0), 1)
+
+
 # ── M7/M8: the merge gate ─────────────────────────────────────────────────────
 
 DECK_PREFIXES = ("deck/",)
@@ -621,7 +719,7 @@ def gate_refusal(result: Mapping, *, main_sha: str,
     if result.get("tests_weakened"):
         return "gate: tests weakened (removed, skipped or loosened)"
     if not result.get("beats_main"):
-        return "gate: does not beat main on the lane's deck"
+        return NOT_BEATING
     if int(result.get("reviews", 0)) < int(result.get("reviews_required", 1)):
         return "gate: reviews missing"
     return None
@@ -747,7 +845,10 @@ def lane_aggregate(heartbeats: Iterable[Mapping]) -> tuple[dict[str, dict], list
 
 __all__ = [
     "BREAKERS",
+    "COHORT_MIN_PRS",
     "DECREASE_ONLY",
+    "GATE_STATS_MIN_PRS",
+    "NOT_BEATING",
     "REVIEW_MODES",
     "REVIEW_VERDICTS",
     "SELECTOR_KEYS",
@@ -764,10 +865,13 @@ __all__ = [
     "apply_command",
     "apply_decisions",
     "breaker_trips",
+    "cohort_compare",
     "cohort_of",
+    "deck_divergence",
     "effective_open_prs",
     "effective_replicas",
     "gate_refusal",
+    "gate_tally",
     "labels_match",
     "lane_aggregate",
     "lifetime_reason",

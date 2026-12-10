@@ -816,8 +816,31 @@ of "Tests that fail today" below has one, run in-process.
   reverting and resuming are operator-signed commands (`halt_merge_queue`,
   `revert {sha}`, `lift_breaker {breaker: merge_queue}`); the gate executes
   the revert. The held-out command runs every `held_out_every` merges and its
-  score goes to the operator's inbox only. Not built: coverage and the
-  deck/held-out divergence breaker.
+  score goes to the operator's inbox only. Not built: the coverage map.
+- Main before launch (§10.3 "invariants hold on main"): the gate runs without
+  a spec (`axor-wrap swarm gate --swarm <id>`), checks main's invariants and
+  signs `{type: main, main_sha, invariants, invariants_failed}`; it posts that
+  to the plane's `main.<gate>` box, which the pre-launch check returns and the
+  browser verifies against the spec's `gate_key`. The gate takes the
+  operator-signed spec, and every newer version, from the plane; it gates no
+  PR until it has one. Failed invariants on main reach the inbox as
+  `main_broken`. Invariant results are cached per sha, so a merged commit is
+  not checked twice.
+- M9 inputs: `kernel.swarm.gate_tally` turns the gate's events (results it
+  ran, merges, revert proposals) into `gate_refusal_pct`, `false_beats_main`
+  (from 20 PRs in the hour), `broken_main` and `no_progress_hours` per lane;
+  the controller service feeds them to `tick`, which until now got none.
+- M12: `kernel.swarm.cohort_compare` per lane and template version — PRs
+  gated, gate pass %, false "beats main" %, merged, tokens per merge. Not
+  conclusive until every cohort has 50 PRs; then a two-standard-error test on
+  pass rates. The controller reports it; the fleet view shows it.
+  Stale-picture rate waits for probes (M10).
+- M8 divergence: at each held-out run the gate also scores the deck on the
+  same main; `kernel.swarm.deck_divergence` over the last five milestones is
+  deck growth minus held-out growth, in percentage points. At the spec's
+  `deck_divergence_pct` the gate refuses deck-only PRs and raises one inbox
+  entry, until an operator signs `lift_breaker {breaker: deck_divergence_pct}`.
+  The held-out score itself still goes only to the operator.
 - M7 reviews and M5 quarantine at the gate: a PR or review counts only if the
   agent's host signed it (`HOST_TAG`, key pinned in the spec's `host_keys`)
   with the labels it spawned the agent with — the agent writes
@@ -836,7 +859,9 @@ of "Tests that fail today" below has one, run in-process.
   agent's own "passed" file, forged merge orders, a post-merge failure and
   its signed revert, PRs not signed by their host, reviews from the same
   slot or lane not counting, a request for changes, a quarantine and its
-  lift. `tests/test_swarm_services.py` covers the host signing an outbox and
+  lift, the gate before launch (main signed, spec taken from the plane),
+  cohorts in the controller's report and the deck breaker with its lift.
+  `tests/test_swarm_services.py` covers the host signing an outbox and
   the controller asking a reviewer that is not the author.
 - Replay: the controller records each tick's inputs (`swarm_tick`), each spec
   version and each applied command; `swarm.controller.replay` re-decides every
