@@ -138,7 +138,7 @@ def sibling_trip(outcomes: Iterable[str], k: int | None) -> bool:
 
 # ── L3: stop phases ──────────────────────────────────────────────────────────
 
-STOP_PHASES = ("running", "applied", "drained")
+STOP_PHASES = ("running", "applied", "drained", "exited")
 
 
 def subtree_stop_status(nodes: Mapping[str, tuple[str, float]], now: float,
@@ -148,18 +148,29 @@ def subtree_stop_status(nodes: Mapping[str, tuple[str, float]], now: float,
     and ``unknown`` while any node's last heartbeat is older than
     ``stale_after`` — an unreachable node may still be acting.
 
+    ``exited`` (plan L5) comes only from a supervisor that saw the process
+    end; such a node is silent by nature, so its silence is not staleness.
+
     ``nodes`` maps node id → (stop_phase, last heartbeat time)."""
     if not nodes:
         return "unknown"
     rank = {p: i for i, p in enumerate(STOP_PHASES)}
     worst = len(STOP_PHASES) - 1
     for phase, seen in nodes.values():
-        if now - seen > stale_after or phase not in rank:
+        if phase not in rank or (phase != "exited" and now - seen > stale_after):
             return "unknown"
         worst = min(worst, rank[phase])
     return STOP_PHASES[worst]
 
 
+def endings(*, settled: bool, drained: bool, exit_observed: bool) -> dict[str, bool]:
+    """Spec v2 Ch.4 §4b: three facts with different evidence, never folded
+    into one "died". settled — the parent's trace has an outcome for the task;
+    ended — the node said it drained; destroyed — a supervisor saw the exit."""
+    return {"settled": settled, "ended": drained or exit_observed,
+            "destroyed": exit_observed}
+
+
 __all__ = ["Control", "narrow", "at_least_as_narrow", "floor_for", "raise_floor",
-           "floor_denial", "sibling_trip", "child_slice", "slice_refund", "subtree_stop_status", "STOP_PHASES",
+           "floor_denial", "sibling_trip", "child_slice", "slice_refund", "subtree_stop_status", "STOP_PHASES", "endings",
            "LOCKED_ALLOWED"]

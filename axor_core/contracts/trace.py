@@ -37,6 +37,9 @@ class TraceEventKind(str, Enum):
     TASK_CIRCUIT_BROKEN = "task_circuit_broken"   # plan L2: retry breaker opened
     CHILD_RESTRICTED = "child_restricted"         # plan G8: a child ended >= RESTRICTED
     BUDGET_SLICE = "budget_slice"                 # plan G9: reserved / returned calls
+    LEASE_GRANTED = "lease_granted"               # plan L4: effect authority to a child
+    LEASE_EXPIRED = "lease_expired"               # plan L4: this node's lease ran out
+    NODE_EXITED = "node_exited"                   # plan L5: a supervisor saw the exit
     SIBLING_BREAKER_TRIPPED = "sibling_breaker_tripped"  # plan G8: a stage was stopped
     TASK_BREAKER_RESET = "task_breaker_reset"     # closed again by an operator
     ORPHAN_RESULT = "orphan_result"

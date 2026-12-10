@@ -171,6 +171,8 @@ class IntentLoop:
         sibling_breaker: int | None = None,
         child_outcome: "Callable[[str], str] | None" = None,
         assignment_fence: "Callable[[Any, str], None] | None" = None,
+        lease_check: "Callable[[str], str | None] | None" = None,
+        remote_spawn_hosts: "tuple[str, ...] | None" = None,
         protected_paths: "tuple[str, ...]" = (),
         budget_cap_calls: int | None = None,
         budget_cap_cost: float | None = None,
@@ -259,6 +261,10 @@ class IntentLoop:
         self._budgets: dict[str, int | None] = {}
         self._child_outcome = child_outcome
         self._assignment_fence = assignment_fence
+        # plan L4: the node's effect lease (None = not lease-bound) and the
+        # hosts it may place children on (None = it may not: not delegable)
+        self._lease_check = lease_check
+        self._remote_spawn_hosts = remote_spawn_hosts
         # Eval paths this node may not change (policy/protected_paths.py, E2).
         self._protected_paths = tuple(protected_paths)
         # Budget: an operator-declared ceiling on APPROVED tool calls per run
@@ -898,6 +904,15 @@ class IntentLoop:
             return ResolvedIntent(intent=intent, approved=False, reason=floor_denial,
                                   result=denial_resp.to_tool_result())
 
+        # plan L4: an effect needs a live lease on a lease-bound node. Not a
+        # signal about the agent either: the parent stopped renewing.
+        lease_denial = self._lease_check(tool_name) if self._lease_check else None
+        if lease_denial is not None:
+            self._record_denial(intent, lease_denial, envelope, "capability")
+            denial_resp = _make_denial_response(lease_denial)
+            return ResolvedIntent(intent=intent, approved=False, reason=lease_denial,
+                                  result=denial_resp.to_tool_result())
+
         # Shared gate denial → ResolvedIntent (records denial + degradation signal).
         def _gate_denial(gd) -> ResolvedIntent:
             self._record_denial(intent, gd.reason, envelope, gd.category)
@@ -1467,6 +1482,23 @@ class IntentLoop:
         if role_reason is not None:
             self._record_denial(spawn_intent, role_reason, envelope, "capability")
             return role_reason, None
+        # plan L4: spawning is an effect — a lease-bound node whose lease ran
+        # out starts nothing — and placing the child on another host is a
+        # capability of its own (remote_spawn), not delegated by default
+        lease_reason = self._lease_check("spawn_child") if self._lease_check else None
+        if lease_reason is not None:
+            self._record_denial(spawn_intent, lease_reason, envelope, "capability")
+            return lease_reason, None
+        host = args.get("host")
+        if host not in (None, "", "local"):
+            from axor_core.kernel.lease import remote_spawn_refusal
+
+            remote = (remote_spawn_refusal(host, self._remote_spawn_hosts)
+                      if isinstance(host, str)
+                      else "remote_spawn: host must be a host name")
+            if remote is not None:
+                self._record_denial(spawn_intent, remote, envelope, "capability")
+                return remote, None
         # Per-value carrier/taint gate — the capability check above only asks
         # "may this node spawn"; it does not inspect WHAT drives the spawn. A
         # tainted free-text task is prompt injection reaching an
@@ -1562,6 +1594,9 @@ class IntentLoop:
             extra["assignment"] = assignment
         if budget is not None:
             extra["budget_calls"] = budget
+        host = args.get("host")
+        if isinstance(host, str) and host not in ("", "local"):
+            extra["host"] = host     # plan L4: gated in _gate_spawn already
         return await self._spawn_callback(tool_use_id, task, context_hint, **extra)
 
     def resolve_spawn_intent(

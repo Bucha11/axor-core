@@ -7,7 +7,9 @@ from typing import TYPE_CHECKING, Callable
 
 if TYPE_CHECKING:
     from axor_core.contracts.admission import AdmissionController
+    from axor_core.contracts.degradation import GovernanceAuthority
     from axor_core.contracts.directives import ControlDirectives
+    from axor_core.kernel.lease import HeldLease
 
 from axor_core import trace as trace_mod
 from axor_core.budget.policy_engine import BudgetPolicyEngine, OptimizationAction
@@ -151,7 +153,28 @@ class GovernedNode:
         max_parallel_children: int | None = None,
         protected_paths: "Sequence[str]" = (),
         sibling_breaker: int | None = None,
+        lease: "HeldLease | None" = None,
+        lease_bound: bool = False,
+        lease_clock: "Callable[[], float] | None" = None,
+        lease_grace: float | None = None,
+        remote_spawn_hosts: "Sequence[str] | None" = None,
     ) -> None:
+        # plan L4 (spec v2 Ch.4 §3, §4c): the effect lease this node holds from
+        # its parent, the leases it granted its children (task_id -> lease), and
+        # the hosts it may place children on (None = it may not)
+        import time as _time
+
+        from axor_core.kernel.lease import DEFAULT_GRACE
+
+        self._lease = lease
+        self._lease_bound = lease_bound or lease is not None
+        self._lease_clock = lease_clock or _time.monotonic
+        self._lease_grace = DEFAULT_GRACE if lease_grace is None else lease_grace
+        self._lease_expiry_said = False
+        self._granted: dict = {}
+        self._remote_spawn_hosts = (tuple(remote_spawn_hosts)
+                                    if remote_spawn_hosts is not None else None)
+        self._trace_sink: list | None = None
         # plan G8: k rejected (or RESTRICTED) children in one stage stop the stage
         self._sibling_breaker = sibling_breaker
         # tool_use_id -> "ok" | "rejected" | "restricted", for the breaker
@@ -381,10 +404,12 @@ class GovernedNode:
         _trace_events = trace_events
 
         self._assignments.bind(trace_events, envelope.node_id)
+        self._trace_sink = trace_events
 
         async def _spawn_child_callback(
             tool_use_id: str, task: str, context_hint: str, role: str | None = None,
             assignment: Assignment | None = None, budget_calls: int | None = None,
+            host: str | None = None,
         ) -> str:
             from axor_core.errors.exceptions import (
                 ChildNotAllowedError,
@@ -398,6 +423,7 @@ class GovernedNode:
                     "context_hint": context_hint,
                     "tool_use_id": tool_use_id,
                     "role": role or "",
+                    **({"host": host} if host else {}),
                 },
                 node_id=envelope.node_id,
                 sequence=0,
@@ -439,6 +465,9 @@ class GovernedNode:
             child_outcome=lambda tid: self._child_outcomes.get(tid, "ok"),
             assignment_fence=lambda a, reason: self._fence_unrun(a, reason,
                                                                  envelope.node_id),
+            lease_check=((lambda tool: self._lease_denial(tool, envelope.node_id))
+                         if self._lease_bound else None),
+            remote_spawn_hosts=self._remote_spawn_hosts,
             # _handle_spawn builds the child's engine by inheriting this one
             # (context root, trusted index, integrity mode), so the loop may judge
             # a spawn on what the task visibly carries — see _spawn_taint_reason.
@@ -480,6 +509,7 @@ class GovernedNode:
             directives=self._directives,
         )
 
+        self._live_loop = intent_loop
         raw_output, raw_payload, budget_export_mode = await self._collect_stream(
             intent_loop=intent_loop,
             envelope=envelope,
@@ -753,6 +783,159 @@ class GovernedNode:
         ))
         return record, marker
 
+    # ── effect lease (plan L4) ────────────────────────────────────────────────
+
+    @staticmethod
+    def _requested_ttl(intent: Intent, role) -> float:  # noqa: ANN001
+        from axor_core.kernel.lease import DEFAULT_REMOTE_TTL
+
+        if role is not None and role.lease_ttl is not None:
+            return float(role.lease_ttl)
+        return DEFAULT_REMOTE_TTL
+
+    def _lease_for_child(self, intent: Intent, role, assignment: Assignment | None,  # noqa: ANN001
+                         child_id: str, envelope: ExecutionEnvelope,
+                         trace_events: list) -> dict:
+        """The child's lease and remote_spawn, as GovernedNode kwargs. A child
+        is lease-bound when it runs on another host, when its role says so, or
+        when this node is lease-bound itself (a lease never outlives its
+        grantor's). remote_spawn reaches a child only through its role."""
+        from axor_core.kernel.lease import GrantedLease, HeldLease, child_ttl
+
+        out: dict = {"remote_spawn_hosts": (self._remote_spawn_hosts
+                                            if role is not None and role.remote_spawn
+                                            else None)}
+        host = intent.payload.get("host")
+        remote = host not in (None, "", "local")
+        bound = remote or self._lease_bound or (role is not None and role.lease_ttl is not None)
+        if not bound:
+            return out
+        now = self._lease_clock()
+        ttl = child_ttl(self._requested_ttl(intent, role), self._lease, self._lease_bound, now)
+        task_id = assignment.task_id if assignment is not None else child_id
+        attempt = assignment.attempt if assignment is not None else 0
+        out.update(lease=HeldLease(task_id, attempt, ttl, now), lease_bound=True,
+                   lease_clock=self._lease_clock, lease_grace=self._lease_grace)
+        self._granted[task_id] = GrantedLease(task_id, attempt, ttl, now, self._lease_grace)
+        trace_events.append(TraceEvent(
+            kind=TraceEventKind.LEASE_GRANTED, node_id=envelope.node_id,
+            sequence=len(trace_events),
+            payload={"child_node_id": child_id, "task_id": task_id, "attempt": attempt,
+                     "ttl": ttl, "host": host if remote else ""}))
+        return out
+
+    @staticmethod
+    def _record_exit(child_executor, child_id: str, envelope: ExecutionEnvelope,  # noqa: ANN001
+                     trace_events: list) -> None:
+        """plan L5: ``destroyed`` only from whoever supervised the process and
+        saw it exit — the executor that ran it, if it can say. Never inferred
+        from a return, a silence or a crash at this end."""
+        observed = getattr(child_executor, "exit_observed", None)
+        if not callable(observed):
+            return
+        try:
+            seen = observed(child_id)
+        except Exception:  # noqa: BLE001 - an exit it cannot report is not claimed
+            return
+        if not isinstance(seen, dict) or "returncode" not in seen:
+            return
+        trace_events.append(TraceEvent(
+            kind=TraceEventKind.NODE_EXITED, node_id=envelope.node_id,
+            sequence=len(trace_events),
+            payload={"child_node_id": child_id, "returncode": seen.get("returncode"),
+                     "observed_by": str(seen.get("observed_by", "supervisor"))}))
+
+    def lease_remaining(self) -> float | None:
+        """Seconds of effect authority left; None = not lease-bound."""
+        if not self._lease_bound:
+            return None
+        return self._lease.remaining(self._lease_clock()) if self._lease else 0.0
+
+    def renew_lease(self, ttl: float) -> None:
+        """The parent's renewal: the TTL counts from now, on this node's clock."""
+        if self._lease is not None:
+            self._lease = self._lease.renewed(ttl, self._lease_clock())
+            self._lease_expiry_said = False
+
+    def _lease_denial(self, tool: str, node_id: str) -> str | None:
+        from axor_core.kernel.lease import lease_denial
+
+        reason = lease_denial(self._lease, self._lease_bound, tool, self._lease_clock())
+        if reason is not None and not self._lease_expiry_said \
+                and self._trace_sink is not None:
+            # said once per expiry: the node narrowed itself
+            self._lease_expiry_said = True
+            lease = self._lease
+            self._trace_sink.append(TraceEvent(
+                kind=TraceEventKind.LEASE_EXPIRED, node_id=node_id,
+                sequence=len(self._trace_sink),
+                payload={"task_id": lease.task_id if lease else "",
+                         "attempt": lease.attempt if lease else 0,
+                         "ttl": lease.ttl if lease else 0.0, "tool": tool}))
+        return reason
+
+    def fence_silent(self, task_id: str, authority: "GovernanceAuthority | None" = None
+                     ) -> str | None:
+        """Fence a child attempt that went silent (spec v2 Ch.4 §4d). Without
+        an operator, only once its lease has provably run out at this end
+        (ttl + grace after the last renewal): then the old attempt can no
+        longer act, and a new one cannot make two. Returns the refusal, or
+        None when fenced."""
+        from axor_core.kernel.lease import silent_fence_refusal
+
+        from axor_core.contracts.degradation import GovernanceAuthority
+
+        operator = (isinstance(authority, GovernanceAuthority)
+                    and authority.authority_type == "human_operator"
+                    and bool(authority.authority_id) and bool(authority.reason_code))
+        state = self._assignments.state(task_id)
+        attempt = state.last_attempt if state is not None else 0
+        if state is None or attempt not in state.live or attempt in state.fenced \
+                or state.settled == attempt:
+            return f"fence_refused: no open attempt for task {task_id!r}"
+        lease = self._granted.get(task_id)
+        if lease is not None and lease.attempt != attempt:
+            lease = None
+        refusal = silent_fence_refusal(lease, self._lease_clock(), operator=operator)
+        if refusal is not None:
+            return refusal
+        by = getattr(authority, "authority_id", "") if operator else "lease_expired"
+        self._assignments.fence(task_id, reason="silent", by=by, attempt=attempt)
+        return None
+
+    async def _renew_while_running(self, child: "GovernedNode", task_id: str,
+                                   attempt: int, requested: float,
+                                   cancel_token) -> None:
+        """Renew the child's lease at a third of its TTL while it runs —
+        unless its attempt is fenced, this node is stopped, or its budget is
+        spent, and never past what this node itself has left."""
+        import asyncio
+
+        from axor_core.kernel.lease import GrantedLease, child_ttl, renewal_refusal
+
+        while True:
+            granted = self._granted.get(task_id)
+            if granted is None or granted.attempt != attempt:
+                return
+            await asyncio.sleep(max(0.05, granted.ttl / 3))
+            state = self._assignments.state(task_id)
+            fenced = state is not None and attempt in state.fenced
+            cap = self._budget_cap_calls
+            loop = getattr(self, "_live_loop", None)
+            spent = loop._budget_spent_calls if loop is not None else None
+            refusal = renewal_refusal(
+                fenced=fenced, stopped=cancel_token.is_cancelled(),
+                budget_exhausted=cap is not None and spent is not None and spent >= cap)
+            if refusal is not None:
+                return
+            now = self._lease_clock()
+            ttl = child_ttl(requested, self._lease, self._lease_bound, now)
+            if ttl <= 0:
+                return
+            child.renew_lease(ttl)
+            self._granted[task_id] = GrantedLease(task_id, attempt, ttl, now,
+                                                  self._lease_grace)
+
     def _fence_unrun(self, assignment: Assignment | None, reason: str, by: str) -> None:
         if assignment is not None:
             self._assignments.fence(assignment.task_id, reason=reason, by=by,
@@ -908,9 +1091,19 @@ class GovernedNode:
                              *(role.accept.paths if role is not None
                                and role.accept is not None else ())),
             sibling_breaker=self._sibling_breaker,
+            **self._lease_for_child(intent, role, assignment, child_lineage.node_id,
+                                    envelope, trace_events),
         )
 
         child_cancel = envelope.cancel_token.child_token()
+        renewing = None
+        granted = self._granted.get(assignment.task_id) if assignment is not None else None
+        if granted is not None and granted.attempt == assignment.attempt:
+            import asyncio as _asyncio
+
+            renewing = _asyncio.ensure_future(self._renew_while_running(
+                child_node, assignment.task_id, assignment.attempt,
+                self._requested_ttl(intent, role), envelope.cancel_token))
         try:
             child_result = await child_node.run(
                 raw_state=child_raw_state,
@@ -955,6 +1148,10 @@ class GovernedNode:
             # that somehow still arrives from it later is an orphan.
             self._fence_unrun(assignment, "node_stale", envelope.node_id)
             return f"[child failed: node_stale ({type(exc).__name__})]"
+        finally:
+            if renewing is not None:
+                renewing.cancel()
+            self._record_exit(child_executor, child_lineage.node_id, envelope, trace_events)
 
         if seen is not None:
             seen["spent_calls"] = getattr(child_node, "last_spent_calls", None)

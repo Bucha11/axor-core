@@ -46,6 +46,12 @@ class ChildRole:
     ``accept``    how the child's work is accepted (contracts/acceptance.py):
                   the parent runs the eval on the returned artifact.
     ``acceptor``  the runner of that eval. Required with ``accept``.
+    ``remote_spawn`` children of this role may themselves place work on other
+                  hosts (spec v2 Ch.4 §3): the capability is not delegable, so
+                  without this a child never holds it, whatever its parent does.
+    ``lease_ttl`` bind this role's children to an effect lease of this many
+                  seconds even on the same host (Ch.4 §4c). Remote children are
+                  lease-bound whatever this says.
     """
 
     name: str
@@ -56,8 +62,12 @@ class ChildRole:
     output: str = "text"
     accept: "AcceptanceSpec | None" = None
     acceptor: "Acceptor | None" = None
+    remote_spawn: bool = False
+    lease_ttl: float | None = None
 
     def __post_init__(self) -> None:
+        if self.lease_ttl is not None and self.lease_ttl <= 0:
+            raise ValueError(f"child role {self.name!r}: lease_ttl must be positive")
         if self.accept is not None and self.acceptor is None:
             raise ValueError(f"child role {self.name!r} declares acceptance but "
                              "no acceptor to run it")
