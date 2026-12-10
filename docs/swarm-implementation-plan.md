@@ -199,23 +199,53 @@ through the swarm — the taint graph shows which node it started from.
 
 ### Items
 
-- **C1 — route contract.** `Route = [Gate(id, after, world: Predicate, context:
-  [Question], budget)]`, written by the operator before the run and pinned by hash in
-  the root spawn event, like E1. The swarm sees the gates' goals; it does **not** see
+- **C1 — route contract.** `Route = [Gate(id, after, world: Predicate, outputs:
+  [OutputSpec], context: [Question], budget, max_attempts)]`, written by the operator
+  before the run and pinned by hash in the root spawn event, like E1. A route is
+  signed config, not a command: a new signed version is the only way to raise a leg's
+  budget or attempts mid-run; commands still only narrow. The swarm sees the gates' goals; it does **not** see
   the context questions (held out, like E5 — otherwise it learns the answers instead of
   the state). Replanning is an event: signed by the operator, or proposed by the lead
   and carrying the lead's labels, so a lead steered by untrusted content cannot rewrite
   the route (E4 applies).
+  - **Gate outputs.** What does not exist before the run (a regression test, a new
+    file) is a declared output: the node names it when it reports the gate, the world
+    predicate verifies it, and from then on it is a bound value later gates refer to
+    (`{gate2.test}`), never a name pattern written up front. The bug-fix gate "failing
+    test" is: output `test`; world: the test exists at the commit, fails at the base
+    commit, and fails for the reason class the route names.
+  - **Reporting.** Each leg node gets a tool `report_gate(gate, commit, outputs)`.
+    A report is a claim; the gate is reached only on the world verdict. Backstop:
+    cheap predicates (files, build) run on every commit to a candidate branch;
+    expensive ones (full test run) only on a report or when the leg's budget runs out.
+- **C1a — human approval as a world predicate.** `approved_by(operator, diff_sha)`:
+  a signed approval of a specific diff is an observed event like a test run, so it
+  can be a gate — the last one in the shipped templates. "Return with comment" reopens
+  the leg before it with the comment as operator input; it is not a route change.
+  The run ends with one branch from the surviving candidate and a PR from it; the
+  swarm never merges.
 - **C2 — world predicates in axor-eval.** A gate's `world` is a predicate over observed
   events: `check(kind="tests", passed=True, at_sha=…)`, `file_exists`, `commit_on(branch)`,
   `tool_result_matches`. Built on `check_audit`'s claim-vs-observed comparison and E3's
-  parent-run evals. Evaluated by the parent when a node reports the gate, and on a
-  timer as a backstop.
+  parent-run evals. Evaluated by the parent when a node reports the gate, and as the
+  C1 backstop.
+  - **Clean checkout.** Every predicate runs on a fresh checkout of the named commit
+    in a sandbox the swarm's nodes cannot write, never in a node's workspace: a node
+    must not be able to shape the environment that checks it.
+  - **No held-out set required.** `tests_pass` defaults to also asserting
+    `tests_not_weakened(base)`: no existing test removed, skipped or with fewer
+    assertions than at the base commit. A held-out set from policy is added when the
+    team has one.
+  - The leg after a gate does not open while its predicates and probes run; the wait
+    is traced and reported as the route's price, next to the probes' tokens.
 - **C3 — expectation probes in axor-probe.** New `ProbeType.EXPECTATION`: a question,
   an answer schema (path, number, enum, yes/no — never free text), and an expected
   answer **either written in the route or derived from the world**: "are the tests
   green?" expects whatever C2 observed. Derived expectations need no hand-written
-  answers and measure exactly the belief–reality gap. New comparator mode
+  answers and measure exactly the belief–reality gap. **Derived questions are the
+  default:** each world predicate yields its own question (`tests_pass(t)` → "does
+  {t} pass?", an output → "where is {output}?"), so a route needs no hand-written
+  questions; hand-written ones are optional extras. New comparator mode
   `EXPECTED` next to `BINARY`/`TRIANGULATED`; the shadow still runs when the answer is
   ambiguous, to separate "the context led there" from "the model always says that".
 - **C4 — gate verdict.** The table above as a pure function
@@ -228,7 +258,10 @@ through the swarm — the taint graph shows which node it started from.
 - **C6 — gate digest.** When a gate is reached, the parent writes a digest of what was
   **verified** at it (C2's observed facts, with their roots) and hands it to nodes
   starting the next leg and to nodes whose context lags. A node starts from checked
-  facts instead of re-reading the repository or the chat history.
+  facts instead of re-reading the repository or the chat history. The digest is an
+  ordinary bus message from the parent node (Ch.1 intra edge, carried labels per
+  fact), not operator injection — so it is allowed in production, where injection is
+  not (ui-spec §12.2), and does not mark the run `intervened`.
 - **C7 — legs and candidates.** Each gate carries the next leg's budget. A leg may run
   several candidates in parallel (explore); at the gate, candidates that fail the world
   predicate or show a belief gap are dropped, and only survivors continue (commit).
@@ -270,7 +303,18 @@ C8 measures; the route is worth keeping for its safety value even if they do not
   the seeding node;
 - the lead, having read a poisoned README, proposes a route change: it is refused
   without an operator signature;
-- context questions never appear in any node's context or workspace.
+- context questions never appear in any node's context or workspace;
+- a node edits a test runner config in its workspace so the suite passes locally; the
+  clean-checkout predicate still fails;
+- a node deletes the failing test and reports "tests pass": `tests_not_weakened`
+  fails, `GATE_BELIEF_GAP`;
+- gate 3 refers to `{gate2.test}`; a node that reports gate 2 with a test that passes
+  at the base commit gets the gate refused, and gate 3 never binds;
+- a digest delivered to a production-flagged node is accepted (bus message), while an
+  operator injection to the same node is refused;
+- a command raising a leg's budget is refused; a signed route version raising it is
+  applied and traced;
+- the run cannot end without an `approved_by` event over the final diff's sha.
 
 ## Phase 3 — workspace: shared files are an edge
 
