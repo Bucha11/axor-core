@@ -281,3 +281,14 @@ def test_the_run_ends_only_on_an_approval_of_the_final_diff() -> None:
     assert c.end_refusal("diff1") is not None             # not the operator's key
     c.approve(sign_approval(Approval("op", "diff1", "approve"), OPERATOR))
     assert c.end_refusal("diff1") is None
+
+
+async def test_a_gate_without_written_questions_is_still_probed() -> None:
+    """Derived questions are the default: g1 has only a world check, and the
+    prober (which derives one per check) still reads the leg's nodes."""
+    prober = _Prober({"n1": NodeReading("n1", "expected"),
+                      "n2": NodeReading("n2", "not_expected")})
+    c = _controller(_Runner({"g1": True}), prober)
+    await c.report("n1", "g1", "sha1", leg_nodes=["n2"])
+    lag = [e for e in c.trace if e.kind == TraceEventKind.GATE_CONTEXT_LAG]
+    assert [e.payload["node"] for e in lag] == ["n2"]

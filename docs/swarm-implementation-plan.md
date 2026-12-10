@@ -27,7 +27,7 @@ Anchors checked against axor-core `ca20738` and axor-wrap of 2026-12-09.
 | G4 + L1 | `send_message` intent; task assignment `{task_id, attempt, epoch}`, fencing, orphan results | **done** (this branch) |
 | G2 + E1, E3, E7 | Acceptance: pinned eval, run by the parent, bound to attempt + artifact digest | **done** — core, axor-wrap (tree `accept:`, git snapshot, bridge facts), axor-eval (EvidenceCase) |
 | E2, E4, E5 | Eval paths unwritable; eval provenance threshold; held-out evals | **done** — core, axor-wrap (sidecar refusal, pinned eval files, held-out), axor-eval (EVAL_TAMPERED, OVERFIT_TO_VISIBLE_EVAL) |
-| C1–C8 | Checkpoint route: fixed gates checked in the world (axor-eval) and in the agents' context (axor-probe, expected drift); free path between gates; token benchmark in axor-lab | **core done** (C1, C1a, C4–C7); C2 axor-eval, C3 axor-probe next |
+| C1–C8 | Checkpoint route: fixed gates checked in the world (axor-eval) and in the agents' context (axor-probe, expected drift); free path between gates; token benchmark in axor-lab | **done** (core C1, C1a, C4–C7; C2 in axor-wrap; C3 in axor-probe); C8 benchmark next |
 | W2, W1, W3 | Workspace writes carry the writer's root; unknown writers fail closed; git as an edge | phase 3 |
 | G7, G8, L2, L3, G9 | Subtree floor; sibling and retry breakers; stop phases; budget slices | phase 4 |
 | G6, G10, E6 | Hook-channel auth; governed native subagents; eval strength | phase 5 |
@@ -233,6 +233,24 @@ Question, SignedRoute, GateResult, Approval, NodeReading), `kernel/route.py`
 checks, consistency, survivors, end of run), `node/route.py`
 (`RouteController`, `ReportGateTool`). The gate runner and the prober are
 protocols; axor-eval and axor-probe implement them. Tests: `tests/route/`.
+
+**C2 done — in axor-wrap, not axor-eval.** axor-eval pins PyPI axor-core
+0.12 and cannot import the route contracts, so the runner sits with the other
+git-facing code: `axor_wrap/gate/runner.py` (`GitGateRunner`: fresh clone,
+fetch by sha, `tests_pass` + `not_weakened`, `fails_at_base` with reason
+class, `file_exists`, `commit_on`; signs the `GateResult`) and
+`axor_wrap/gate/weakened.py`. Not yet: an `axor gate` CLI.
+
+**C3 done.** `axor_probe/expectation.py`: `ProbeType.EXPECTATION`,
+`ComparisonMode.EXPECTED`, `GateProber` (core's `Prober`). Questions are the
+gate's written ones or, by default, derived — one per world check and output,
+with `$out.<name>` resolved to what the node reported. Asked on a snapshot copy
+(optional sanitizer), answers read by schema only; an optional shadow (goal
+only, no context) marks answers the model gives anyway as uninformative; a node
+with no informative answer gets no reading and its claim stands. A wrong path
+outside the changed files and the expected outputs reads `off_course`.
+`GateProber.cost` counts inferences for the C8 benchmark. Core now probes any
+gate with world checks or outputs, not only gates with written questions.
 
 - **C1 — route contract.** `Route = [Gate(id, after, world: Predicate, outputs:
   [OutputSpec], context: [Question], budget, max_attempts)]`, written by the operator

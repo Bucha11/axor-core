@@ -226,7 +226,9 @@ class RouteController:
 
         nodes = sorted(set([node_id, *(leg_nodes or [])]))
         readings: dict[str, NodeReading] = {}
-        if self._prober is not None and gate.context:
+        # derived questions are the default: a gate with world checks or outputs
+        # but no written questions is still probed (the prober derives them)
+        if self._prober is not None and (gate.context or gate.world or gate.outputs):
             readings = await self._prober.probe(gate, result, nodes)
         # the reporter claimed the gate: with no reading, that claim IS its belief
         context = {n: (readings[n].reading if n in readings else "expected")
