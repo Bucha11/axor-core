@@ -71,3 +71,10 @@ class ControlDirectives(Protocol):
     # The operator's degradation floor for the node at the end of ``path``
     # (root → node): the highest floor set on any node of the path
     # (``axor_core.kernel.control.floor_for``). 0 = NORMAL, no floor.
+    #
+    # Optional (plan O2):
+    #
+    #   def tool_refusal(self, tool: str) -> str | None: ...
+    #
+    # Why the org's ceiling, intersected with local config by the adapter
+    # (``axor_core.kernel.org.intersect``), refuses ``tool`` — or None.

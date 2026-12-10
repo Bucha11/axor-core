@@ -31,7 +31,7 @@ Anchors checked against axor-core `ca20738` and axor-wrap of 2026-12-09.
 | W2, W1, W3 | Workspace writes carry the writer's root; unknown writers fail closed; git as an edge | **done** — axor-wrap (`agents/writes.py`, `agents/githooks.py`, sidecar) |
 | G7, G8, L2, L3, G9 | Subtree floor; sibling and retry breakers; stop phases; budget slices | **done** — core (`kernel/control.py`, assignments, intent loop), axor-wrap (plane session/admission), control plane (`stop_phase`, `GET /{node}/stop-status`) |
 | G6, G10, E6 | Hook-channel auth; governed native subagents; eval strength | **done** — core (E6 verdict), axor-wrap (`agents/channel.py`, sidecar, runner, tree `swarm:`, accept `baseline`/`mutants`) |
-| L4, L5, O1–O5, W4 | Effect lease, remote spawn, supervisor exit, multi-operator org | phase 6 |
+| L4, L5, O1–O5, W4 | Effect lease, remote spawn, supervisor exit, multi-operator org | **done** (O5 gate only) — core (`kernel/lease.py`, `kernel/org.py`, `federation/org.py`, intent loop, node), axor-wrap (`plane/org.py`, sidecar W4, runner exits), control plane (`exited` phase) |
 | M1–M13 | Mass swarms: signed swarm spec, deterministic controllers and slots, selector commands, recycling, continuous route, lane breakers, cohorts, client-side signer | phase 7 |
 
 ---
@@ -547,6 +547,55 @@ cross-host edge without them is unsafe.
   closed narrowing command set with quorum and operator transparency, `org_peer` and
   origin labels on shared memory, content visibility after remote-sessions E2E (Ch.7).
 - **W4** — a second federation on one host only under OS-level isolation.
+
+### As built · **done** (O5: the rule only)
+
+- L4: `kernel.lease` — effect tools (anything not read-only, fail-closed) need a
+  live lease; a child's lease is the parent's grant (`ttl` from the role's
+  `lease_ttl`, bound by the parent's own remaining lease), renewed by the parent
+  every ttl/3 while the child runs. An expired lease refuses effects (one
+  `LEASE_EXPIRED` per attempt); reads go on. `GovernedNode.fence_silent` fences
+  a silent attempt only as an operator act, with id and reason. `remote_spawn`
+  is a role flag (`ChildRole.remote_spawn`, default off, never inherited); the
+  host is checked against `remote_spawn_hosts` (fnmatch) and recorded in
+  `LEASE_GRANTED`. A remote child is lease-bound by default. Not built: the
+  transport that places a child on another host (the kernel gates, leases and
+  records the host only), and a check that effect tool timeouts fit inside the
+  grace period.
+- L5: `NODE_EXITED` comes only from the runner that started and waited on the
+  process (`executor.exit_observed`). In axor-wrap the tree runner sends it to
+  the plane as `node_exited` plane telemetry (no `schema_version`, so a plane
+  pinned to an older kernel reads it); a node's own heartbeat claiming `exited`
+  is ignored. The plane's stop status treats `exited` as final and never stale
+  (`kernel.control.endings`, `mark_exited`).
+- O1: `federation.org.OrgTrust` — the org root is pinned locally
+  (`AXOR_ORG_ROOT` or the saved connection); federation certificates have an
+  integer `not_after`, revocation lists must be fresher than 24 h and only
+  newer lists replace older ones. Signed org documents use integer epoch
+  seconds (JCS refuses floats).
+- O2: `kernel.org.intersect` — ceilings only subtract from local posture;
+  an attempted widening is reported, not applied. `tool_refusal` is checked by
+  the intent loop (via directives) before the lease and by the sidecar.
+- O3: closed command set (stop, pause, budget_cap, revoke_capability, policy,
+  fence), each with a minimum signer role; quorum of two admins when a command
+  reaches more than one federation or more than 10 nodes (a selector without a
+  federation key counts as several). `OrgState.apply` returns one of
+  applied / sig_invalid / noop_stale / noop_not_addressed /
+  sig_role_insufficient / quorum_insufficient / rejected_widening /
+  noop_absorbed, acks it upstream (`org_ack`) and logs it; the sidecar shows
+  the operator each applied command with its signers and reason.
+- O4: `org_peer_level` caps a peer at L2; `shared_entry_sources` labels a
+  foreign entry with `memory` provenance and its origin, and critical entries
+  are never discountable. Not wired into the sidecar's shared-memory reads yet.
+- O5: `content_refusal` — content of another org's sessions stays hidden
+  unless remote sessions are end-to-end encrypted, which they are not yet; the
+  rule is default-off and nothing can turn it on.
+- W4: the sidecar claims its socket directory (`federation.json`: federation
+  fingerprint, pid). A live claim by a different federation on the same host
+  makes the second sidecar refuse every tool call; OS-level isolation (separate
+  users or containers, so separate socket directories) is the only way to run
+  two. Org ceilings for `remote_spawn_hosts` and `lease_required` apply to new
+  nodes only, not retroactively to running ones.
 
 ---
 

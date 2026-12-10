@@ -904,6 +904,22 @@ class IntentLoop:
             return ResolvedIntent(intent=intent, approved=False, reason=floor_denial,
                                   result=denial_resp.to_tool_result())
 
+        # plan O2: the org ceiling and revoked capabilities, as the adapter
+        # intersected them (contracts/directives.py, optional)
+        org_ask = getattr(self._directives, "tool_refusal", None) if self._directives else None
+        org_denial = None
+        if org_ask is not None:
+            try:
+                org_denial = org_ask(tool_name)
+            except Exception:  # noqa: BLE001 - a broken adapter narrows nothing it cannot say
+                log.warning("directives.tool_refusal raised; no org ceiling applied",
+                            exc_info=True)
+        if org_denial is not None:
+            self._record_denial(intent, org_denial, envelope, "capability")
+            denial_resp = _make_denial_response(org_denial)
+            return ResolvedIntent(intent=intent, approved=False, reason=org_denial,
+                                  result=denial_resp.to_tool_result())
+
         # plan L4: an effect needs a live lease on a lease-bound node. Not a
         # signal about the agent either: the parent stopped renewing.
         lease_denial = self._lease_check(tool_name) if self._lease_check else None
