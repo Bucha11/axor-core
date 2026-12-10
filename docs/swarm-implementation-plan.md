@@ -27,7 +27,7 @@ Anchors checked against axor-core `ca20738` and axor-wrap of 2026-12-09.
 | G4 + L1 | `send_message` intent; task assignment `{task_id, attempt, epoch}`, fencing, orphan results | **done** (this branch) |
 | G2 + E1, E3, E7 | Acceptance: pinned eval, run by the parent, bound to attempt + artifact digest | **done** — core, axor-wrap (tree `accept:`, git snapshot, bridge facts), axor-eval (EvidenceCase) |
 | E2, E4, E5 | Eval paths unwritable; eval provenance threshold; held-out evals | **done** — core, axor-wrap (sidecar refusal, pinned eval files, held-out), axor-eval (EVAL_TAMPERED, OVERFIT_TO_VISIBLE_EVAL) |
-| C1–C8 | Checkpoint route: fixed gates checked in the world (axor-eval) and in the agents' context (axor-probe, expected drift); free path between gates; token benchmark in axor-lab | phase 2b |
+| C1–C8 | Checkpoint route: fixed gates checked in the world (axor-eval) and in the agents' context (axor-probe, expected drift); free path between gates; token benchmark in axor-lab | **core done** (C1, C1a, C4–C7); C2 axor-eval, C3 axor-probe next |
 | W2, W1, W3 | Workspace writes carry the writer's root; unknown writers fail closed; git as an edge | phase 3 |
 | G7, G8, L2, L3, G9 | Subtree floor; sibling and retry breakers; stop phases; budget slices | phase 4 |
 | G6, G10, E6 | Hook-channel auth; governed native subagents; eval strength | phase 5 |
@@ -226,6 +226,13 @@ nodes work from different pictures; the **same wrong answer** means an assumptio
 through the swarm — the taint graph shows which node it started from.
 
 ### Items
+
+**Core done.** `contracts/route.py` (Route, Gate, WorldCheck, OutputSpec,
+Question, SignedRoute, GateResult, Approval, NodeReading), `kernel/route.py`
+(verdict table, version and command rules, `{gate.output}` binding, result
+checks, consistency, survivors, end of run), `node/route.py`
+(`RouteController`, `ReportGateTool`). The gate runner and the prober are
+protocols; axor-eval and axor-probe implement them. Tests: `tests/route/`.
 
 - **C1 — route contract.** `Route = [Gate(id, after, world: Predicate, outputs:
   [OutputSpec], context: [Question], budget, max_attempts)]`, written by the operator

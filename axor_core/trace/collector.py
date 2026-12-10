@@ -454,6 +454,24 @@ _KIND_ALLOWED_PAYLOAD: dict[TraceEventKind, set[str]] = {
     # assignment fencing and acceptance: identities, digests and verdicts only
     TraceEventKind.ASSIGNMENT_FENCED: {"task_id", "attempt", "reason", "by"},
     TraceEventKind.ORPHAN_RESULT: {"task_id", "attempt", "epoch"},
+    # checkpoint route: ids, shas, verdicts; never a question's text
+    TraceEventKind.ROUTE_VERSION_APPLIED: {
+        "route_id", "version", "route_hash", "by", "previous_version"},
+    TraceEventKind.ROUTE_CHANGE_REFUSED: {
+        "route_id", "version", "by", "reason", "gate_id", "field", "requested"},
+    TraceEventKind.ROUTE_PROPOSED: {
+        "route_id", "version", "by", "route_hash", "tainted", "sources"},
+    TraceEventKind.ROUTE_APPROVAL: {"operator", "diff_sha", "decision", "verified"},
+    TraceEventKind.GATE_REPORTED: {"gate_id", "node", "commit", "outputs"},
+    TraceEventKind.GATE_REFUSED: {"gate_id", "node", "reason"},
+    TraceEventKind.GATE_REACHED: {"gate_id", "node", "commit", "verdict", "response", "world", "checks", "route_hash", "attempt", "runner"},
+    TraceEventKind.GATE_BELIEF_GAP: {"gate_id", "node", "commit", "verdict", "response", "world", "checks", "route_hash", "attempt", "runner"},
+    TraceEventKind.GATE_CONTEXT_LAG: {"gate_id", "node", "commit", "verdict", "response", "world", "checks", "route_hash", "attempt", "runner"},
+    TraceEventKind.GATE_OFF_COURSE: {"gate_id", "node", "commit", "verdict", "response", "world", "checks", "route_hash", "attempt", "runner"},
+    TraceEventKind.GATE_NOT_YET: {"gate_id", "node", "commit", "verdict", "response", "world", "checks", "route_hash", "attempt", "runner"},
+    TraceEventKind.GATE_CONSISTENCY: {
+        "gate_id", "question", "disagreement", "shared_wrong"},
+    TraceEventKind.GATE_DIGEST_SENT: {"gate_id", "to"},
     TraceEventKind.CHILD_ACCEPTED: {
         "eval_ref", "artifact_digest", "task_id", "attempt",
         "observed_output_digest", "child_node_id", "runner",

@@ -39,6 +39,20 @@ class TraceEventKind(str, Enum):
     # artifact. Records only; labels are never changed by acceptance.
     CHILD_ACCEPTED = "child_accepted"
     CHILD_REJECTED = "child_rejected"
+    # Checkpoint route (contracts/route.py, kernel/route.py)
+    ROUTE_VERSION_APPLIED = "route_version_applied"
+    ROUTE_CHANGE_REFUSED = "route_change_refused"
+    ROUTE_PROPOSED = "route_proposed"
+    ROUTE_APPROVAL = "route_approval"
+    GATE_REPORTED = "gate_reported"
+    GATE_REFUSED = "gate_refused"
+    GATE_REACHED = "gate_reached"
+    GATE_BELIEF_GAP = "gate_belief_gap"
+    GATE_CONTEXT_LAG = "gate_context_lag"
+    GATE_OFF_COURSE = "gate_off_course"
+    GATE_NOT_YET = "gate_not_yet"
+    GATE_CONSISTENCY = "gate_consistency"
+    GATE_DIGEST_SENT = "gate_digest_sent"
 
     # context
     CONTEXT_COMPRESSED = "context_compressed"
