@@ -30,7 +30,7 @@ Anchors checked against axor-core `ca20738` and axor-wrap of 2026-12-09.
 | C1–C8 | Checkpoint route: fixed gates checked in the world (axor-eval) and in the agents' context (axor-probe, expected drift); free path between gates; token benchmark in axor-lab | **done** (core C1, C1a, C4–C7; C2 in axor-wrap; C3 in axor-probe; C8 harness in axor-lab, no trials run yet) |
 | W2, W1, W3 | Workspace writes carry the writer's root; unknown writers fail closed; git as an edge | **done** — axor-wrap (`agents/writes.py`, `agents/githooks.py`, sidecar) |
 | G7, G8, L2, L3, G9 | Subtree floor; sibling and retry breakers; stop phases; budget slices | **done** — core (`kernel/control.py`, assignments, intent loop), axor-wrap (plane session/admission), control plane (`stop_phase`, `GET /{node}/stop-status`) |
-| G6, G10, E6 | Hook-channel auth; governed native subagents; eval strength | phase 5 |
+| G6, G10, E6 | Hook-channel auth; governed native subagents; eval strength | **done** — core (E6 verdict), axor-wrap (`agents/channel.py`, sidecar, runner, tree `swarm:`, accept `baseline`/`mutants`) |
 | L4, L5, O1–O5, W4 | Effect lease, remote spawn, supervisor exit, multi-operator org | phase 6 |
 | M1–M13 | Mass swarms: signed swarm spec, deterministic controllers and slots, selector commands, recycling, continuous route, lane breakers, cohorts, client-side signer | phase 7 |
 
@@ -500,6 +500,38 @@ wired into the sidecar, the runner's environment and `run_tree`. Tests:
 - **E6 — eval strength.** Baseline must fail (the eval rejects the pre-change artifact
   when the task claims a behaviour change), and the kill rate on planted defects is
   recorded as `eval_strength`; a gate may require a minimum.
+
+### As built · **done**
+
+- G6: the channel is authenticated by the OS, not by a token. The sidecar asks
+  the socket which pid connected (`SO_PEERCRED` / `LOCAL_PEERPID`) and walks its
+  ancestry. The runner starts each node's CLI held in a shim, registers the pid
+  with the sidecar under the tree run's key (HMAC, `node_pid`), then lets it exec
+  into the CLI (same pid). An event from a registered node's process tree is that
+  node's whatever it names; naming another node, or naming a registered node from
+  outside its process tree, is refused and counted (`forged` in the node report).
+  Lifting a pause on a registered node needs the run's signature; pausing does
+  not. A node whose registration failed is unverified, and its answer is
+  untrusted (`cross_process_in`). Residual: a node's own shell is in the same
+  process tree as its hooks, so it can still add facts about itself; acceptance
+  does not read them (E3). Linux and macOS only.
+- G10: tree nodes take `swarm: none | opaque | governed` (default `governed`,
+  what the sidecar already did). The mode comes from the signed registration,
+  `AXOR_SPAWN` only for unregistered sessions. `none` refuses the Agent/Task tool;
+  `opaque` folds the subagent's calls into its node (no node of its own, no
+  spawn edge) and taints its answer `child_agent`. The kernel's own `spawn_child`
+  stays off in leaves (`allow_spawn=False`).
+- E6: `AcceptanceSpec.baseline_must_fail` and `min_strength`;
+  `Observation.baseline_passed` and `eval_strength`;
+  `kernel.acceptance.strength_refusal` fails closed (a requirement whose
+  measurement did not happen is not met). A weak eval rejects the work but is
+  not a claim mismatch: the task closes and goes to an operator, since a retry
+  under the same eval proves nothing. In axor-wrap, `accept: {baseline: true}`
+  runs the command on the workspace as it was when the tree started, and
+  `mutants: {dir, min}` applies each `*.patch` (kept outside the workspace) to
+  the child's commit; the share caught is `eval_strength`. Both are measured only
+  when the visible check passed, and both are part of `eval_ref`. axor-eval does
+  not turn a weak eval into a deviation: it is a fault of the eval, not the agent.
 
 ---
 

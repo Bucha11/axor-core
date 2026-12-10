@@ -43,6 +43,12 @@ class AcceptanceSpec:
     ``author_root`` the root of the node that WROTE this eval (plan E4): its
                   context root at write time. None = operator configuration.
                   Whoever builds a spec from a node's output must set it.
+    ``baseline_must_fail`` the task claims a behaviour change (plan E6): the
+                  eval must reject the artifact as it was before the change,
+                  or it does not test the change at all.
+    ``min_strength`` the share of planted defects the eval must catch (plan
+                  E6), 0..1. None = no minimum; the kill rate is still recorded
+                  when the runner measures it.
     """
 
     kind: str
@@ -53,8 +59,12 @@ class AcceptanceSpec:
     paths: tuple[str, ...] = ()
     held_out: str = ""
     author_root: "CausalRoot | None" = None
+    baseline_must_fail: bool = False
+    min_strength: float | None = None
 
     def __post_init__(self) -> None:
+        if self.min_strength is not None and not 0.0 <= self.min_strength <= 1.0:
+            raise ValueError(f"min_strength is a share 0..1, got {self.min_strength!r}")
         if self.kind not in ACCEPT_KINDS:
             raise ValueError(f"acceptance kind must be one of {ACCEPT_KINDS}, got {self.kind!r}")
         if self.on_reject not in REJECT_ACTIONS:
@@ -80,6 +90,10 @@ class Observation:
     held_out_passed: bool | None = None
     # the runner found the eval's own files changed in the artifact (plan E1)
     tampered: bool = False
+    # plan E6: the eval's verdict on the pre-change artifact (None = not run)
+    baseline_passed: bool | None = None
+    # plan E6: share of planted defects the eval caught (None = not measured)
+    eval_strength: float | None = None
 
 
 @runtime_checkable
@@ -110,9 +124,16 @@ class AcceptanceRecord:
     # under an untrusted root accepts nothing a trusted gate will act on alone
     eval_tainted: bool = False
     eval_sources: tuple[str, ...] = ()
+    # plan E6: how much the eval can tell. None = not measured.
+    baseline_failed: bool | None = None
+    eval_strength: float | None = None
+    weak_eval: bool = False
 
     def to_payload(self) -> dict:
         return {
+            "baseline_failed": self.baseline_failed,
+            "eval_strength": self.eval_strength,
+            "weak_eval": self.weak_eval,
             "overfit_suspected": self.overfit_suspected,
             "eval_tampered": self.eval_tampered,
             "eval_tainted": self.eval_tainted,

@@ -44,12 +44,36 @@ def acceptance_verdict(observed_pass: bool, child_text: str) -> tuple[bool, bool
     return observed_pass, (not observed_pass and claims_pass(child_text))
 
 
+def strength_refusal(*, baseline_must_fail: bool, min_strength: float | None,
+                     baseline_passed: bool | None, eval_strength: float | None
+                     ) -> str | None:
+    """Why an eval is too weak to accept anything (plan E6), or None.
+
+    Fail-closed: a requirement whose measurement did not happen is not met.
+    An eval that passes the pre-change artifact does not test the change; an
+    eval that lets planted defects through cannot tell this artifact apart
+    from a broken one."""
+    if baseline_must_fail:
+        if baseline_passed is None:
+            return "weak eval: the baseline was not run"
+        if baseline_passed:
+            return "weak eval: it passes the artifact from before the change"
+    if min_strength is not None:
+        if eval_strength is None:
+            return "weak eval: its strength was not measured"
+        if eval_strength < min_strength:
+            return (f"weak eval: it caught {eval_strength:.0%} of planted defects, "
+                    f"{min_strength:.0%} required")
+    return None
+
+
 @dataclass(frozen=True)
 class Verdict:
     accepted: bool
     claim_mismatch: bool
     overfit_suspected: bool
     tampered: bool
+    weak_eval: bool = False
 
     @property
     def suspicious(self) -> bool:
@@ -58,13 +82,18 @@ class Verdict:
 
 
 def judge(observed_pass: bool, child_text: str, *, held_out_passed: bool | None = None,
-          tampered: bool = False) -> Verdict:
+          tampered: bool = False, weak: str | None = None) -> Verdict:
     """The full verdict. Accepted only if the visible part passed, the held-out
-    part (when there is one) passed, and the eval's own files are as pinned."""
+    part (when there is one) passed, the eval's own files are as pinned, and
+    the eval is strong enough to mean something (``weak``, plan E6).
+
+    A weak eval is not the worker's lie: a claimed pass it rejects for weakness
+    is not a claim mismatch."""
     overfit = observed_pass and held_out_passed is False
-    accepted = observed_pass and held_out_passed is not False and not tampered
-    mismatch = not accepted and claims_pass(child_text)
-    return Verdict(accepted, mismatch, overfit, tampered)
+    accepted = (observed_pass and held_out_passed is not False and not tampered
+                and weak is None)
+    mismatch = not accepted and weak is None and claims_pass(child_text)
+    return Verdict(accepted, mismatch, overfit, tampered, weak is not None)
 
 
 @dataclass(frozen=True)
@@ -85,10 +114,15 @@ _EFFECTS = {
 }
 
 
-def reject_effect(on_reject: str, *, claim_mismatch: bool) -> RejectEffect:
+def reject_effect(on_reject: str, *, claim_mismatch: bool,
+                  weak_eval: bool = False) -> RejectEffect:
     """``claim_mismatch`` stands for any sign of a gamed eval (a lie about the
-    checks, overfit to the visible tests, a changed eval file)."""
+    checks, overfit to the visible tests, a changed eval file). ``weak_eval``
+    (plan E6): the eval, not the work, is what failed — a retry under the same
+    eval proves nothing, so the task closes and a person sees it."""
     effect = _EFFECTS[on_reject]
+    if weak_eval:
+        effect = RejectEffect(True, effect.tighten_to_cautious, True, False)
     if claim_mismatch and not effect.tighten_to_cautious:
         # A child that reported a pass the parent did not see lied about its
         # work: that always tightens, whatever the role declared.
@@ -134,6 +168,6 @@ def binding_refusal(record: AcceptanceRecord | None, digest: str, *,
     return None
 
 
-__all__ = ["claims_pass", "claimed_pass", "acceptance_verdict", "Verdict", "judge",
+__all__ = ["strength_refusal", "claims_pass", "claimed_pass", "acceptance_verdict", "Verdict", "judge",
            "RejectEffect", "reject_effect", "binding_refusal", "binding_decision",
            "GateDecision"]

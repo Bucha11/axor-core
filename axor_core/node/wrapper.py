@@ -642,7 +642,12 @@ class GovernedNode:
         on a rejection, the marker the parent is handed instead of the work.
         Labels are not touched: acceptance is a record, never an endorsement."""
         from axor_core.contracts.trace import TraceEvent
-        from axor_core.kernel.acceptance import claimed_pass, judge, reject_effect
+        from axor_core.kernel.acceptance import (
+            claimed_pass,
+            judge,
+            reject_effect,
+            strength_refusal,
+        )
         from axor_core.taint.fingerprint import content_fingerprint
 
         import inspect
@@ -662,14 +667,25 @@ class GovernedNode:
             digest = f"value:{content_fingerprint(output)}"
         held_out: bool | None = None
         tampered = False
+        baseline_passed: bool | None = None
+        strength: float | None = None
         try:
             seen = await role.acceptor.evaluate(spec, digest, output)
             passed, out_digest, summary = seen.passed, seen.output_digest, seen.summary
             held_out, tampered = seen.held_out_passed, seen.tampered
+            baseline_passed = getattr(seen, "baseline_passed", None)
+            strength = getattr(seen, "eval_strength", None)
         except Exception as exc:  # noqa: BLE001 - an eval that cannot run accepts nothing
             passed, out_digest = False, ""
             summary = f"eval failed to run: {type(exc).__name__}"
-        verdict = judge(passed, output, held_out_passed=held_out, tampered=tampered)
+        weak = strength_refusal(
+            baseline_must_fail=spec.baseline_must_fail, min_strength=spec.min_strength,
+            baseline_passed=baseline_passed, eval_strength=strength,
+        ) if passed and not tampered else None
+        if weak is not None:
+            summary = f"{summary}; {weak}" if summary else weak
+        verdict = judge(passed, output, held_out_passed=held_out, tampered=tampered,
+                        weak=weak)
         accepted, mismatch = verdict.accepted, verdict.claim_mismatch
         # The eval's own provenance at the parent (plan E4). An eval whose
         # command the parent got from a node that read untrusted content is
@@ -696,6 +712,8 @@ class GovernedNode:
             claim_mismatch=mismatch, summary=summary[:200],
             overfit_suspected=verdict.overfit_suspected, eval_tampered=tampered,
             eval_tainted=eval_tainted, eval_sources=eval_sources,
+            baseline_failed=(None if baseline_passed is None else not baseline_passed),
+            eval_strength=strength, weak_eval=verdict.weak_eval,
         )
         if assignment is not None:
             self._acceptances[assignment.task_id] = record
@@ -703,7 +721,8 @@ class GovernedNode:
                    "runner": spec.runner}
         marker: str | None = None
         if not accepted:
-            effect = reject_effect(spec.on_reject, claim_mismatch=verdict.suspicious)
+            effect = reject_effect(spec.on_reject, claim_mismatch=verdict.suspicious,
+                                   weak_eval=verdict.weak_eval)
             payload["on_reject"] = spec.on_reject
             payload["needs_operator"] = effect.needs_operator
             payload["tightened"] = effect.tighten_to_cautious
