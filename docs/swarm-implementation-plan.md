@@ -879,6 +879,22 @@ of "Tests that fail today" below has one, run in-process.
   `attest_source {resource}` (the fleet view's "attest") discharges what was
   traced so far; the controller leaves that command to the gate. The inbox
   gets `source_flagged` when a source first turns FLAGGED.
+- Exfiltration on the client's hosts (axor-wrap `swarm/sessions.py`): a swarm
+  agent's hook appends each call it decided or saw come back to
+  `$AXOR_SWARM_SESSIONS` — tool, the locator arguments only, ran or refused.
+  Its host folds each session into core's `SessionAuditRecord` and through
+  axor-sentinel's sink, evidence and P1–P4 (`observe.ReputationBook`). Two
+  departures from a plain deployment: the agent's own directory is not a
+  resource (a `Write` to its checkout is its work, not an export), and a
+  session is tainted only by a URL or an MCP tool, not by local files. What
+  is not CLEAN — level, facts and the agents that touched it per resource —
+  is signed `{type: exfil, host, version, …}` with the host key and sent to
+  the controller; evidence, sessions and clean resources never leave the
+  host. The controller takes the newest version per host (pinned key), joins
+  hosts by the higher level, reports `exfil` and adds `exfil_flagged` to the
+  inbox with quarantine buttons for the agents' slots. A FLAGGED resource an
+  agent touched joins its `flagged_reads`, so its PRs need a review. P2 counts
+  distinct origins per host, not across hosts: hosts send no evidence.
 - Main before launch (§10.3 "invariants hold on main"): the gate runs without
   a spec (`axor-wrap swarm gate --swarm <id>`), checks main's invariants and
   signs `{type: main, main_sha, invariants, invariants_failed}`; it posts that
