@@ -63,3 +63,11 @@ class ControlDirectives(Protocol):
         """The operator's current call cap, or None for none. The kernel
         enforces the LOWER of this and its own configured cap."""
         ...
+
+    # Optional (plan G7), asked with getattr so older adapters keep working:
+    #
+    #   def level_floor(self, path: tuple[str, ...]) -> int: ...
+    #
+    # The operator's degradation floor for the node at the end of ``path``
+    # (root → node): the highest floor set on any node of the path
+    # (``axor_core.kernel.control.floor_for``). 0 = NORMAL, no floor.

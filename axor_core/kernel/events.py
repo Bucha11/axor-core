@@ -96,6 +96,8 @@ class EventKind(str, Enum):
     NODE_SPAWNED = "node_spawned"
     MESSAGE_SENT = "message_sent"
     MESSAGE_RECEIVED = "message_received"
+    # plan G9: calls reserved for a child at spawn / returned when it ends
+    BUDGET_SLICE = "budget_slice"
 
 
 class Verdict(str, Enum):

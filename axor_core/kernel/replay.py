@@ -417,6 +417,11 @@ def replay(
                 state.budget_spent_cost += config.weight_of(
                     str(event.payload.get("tool", ""))
                 )
+        elif event.kind is EventKind.BUDGET_SLICE:
+            # plan G9: a child's slice is spent by the parent at spawn; its
+            # unspent part comes back when the child ends
+            state.budget_spent_calls += (int(event.payload.get("reserved", 0) or 0)
+                                         - int(event.payload.get("returned", 0) or 0))
         elif event.kind is EventKind.TOOL_RESULT:
             ref = event.payload.get("value_ref") or event.causal_root
             if ref:

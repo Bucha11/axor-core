@@ -34,6 +34,11 @@ class TraceEventKind(str, Enum):
     # Assignment fencing (kernel/assignment.py): an attempt declared dead, and
     # a return that arrived from one and therefore settled nothing.
     ASSIGNMENT_FENCED = "assignment_fenced"
+    TASK_CIRCUIT_BROKEN = "task_circuit_broken"   # plan L2: retry breaker opened
+    CHILD_RESTRICTED = "child_restricted"         # plan G8: a child ended >= RESTRICTED
+    BUDGET_SLICE = "budget_slice"                 # plan G9: reserved / returned calls
+    SIBLING_BREAKER_TRIPPED = "sibling_breaker_tripped"  # plan G8: a stage was stopped
+    TASK_BREAKER_RESET = "task_breaker_reset"     # closed again by an operator
     ORPHAN_RESULT = "orphan_result"
     # Acceptance (contracts/acceptance.py): the parent's own eval of a child's
     # artifact. Records only; labels are never changed by acceptance.

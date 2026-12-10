@@ -19,6 +19,10 @@ from typing import Literal
 ReturnVerdict = Literal["settle", "orphan"]
 
 UNFENCED_PREDECESSOR = "unfenced_predecessor"
+TASK_CIRCUIT_BROKEN = "task_circuit_broken"
+# consecutive attempts that ended without a result (crashed, timed out, fenced)
+# before the task's breaker opens (plan L2). A reported failure is a result.
+BREAKER_THRESHOLD = 3
 
 
 @dataclass(frozen=True)
@@ -51,6 +55,10 @@ class TaskState:
     # closed by the parent (e.g. its acceptance rejected the work and the role
     # allows no retry): no further attempt may start
     closed: bool = False
+    # plan L2: attempts in a row that ended with no result, and whether that
+    # opened the task's breaker. Only a signed operator fact closes it again.
+    unresulted: int = 0
+    broken: bool = False
 
 
 def spawn_refusal(state: TaskState | None) -> str | None:
@@ -63,6 +71,10 @@ def spawn_refusal(state: TaskState | None) -> str | None:
         return None
     if state.closed:
         return f"spawn_refused: task_closed (task {state.task_id!r} takes no more attempts)"
+    if state.broken:
+        return (f"spawn_refused: {TASK_CIRCUIT_BROKEN} (task {state.task_id!r}: "
+                f"{state.unresulted} attempts in a row ended without a result; an "
+                "operator must reset it)")
     pending = sorted(state.live - state.fenced)
     if pending:
         return (f"spawn_refused: {UNFENCED_PREDECESSOR} (task {state.task_id!r} "
@@ -86,10 +98,12 @@ def open_attempt(state: TaskState | None, task_id: str, epoch: int
 def fence_attempt(state: TaskState, attempt: int) -> TaskState:
     """Declare an attempt dead. Fencing a settled attempt changes nothing: a
     result already accepted is not un-accepted."""
-    if state.settled == attempt:
+    if state.settled == attempt or attempt in state.fenced:
         return state
+    streak = state.unresulted + 1
     return replace(state, live=state.live - {attempt},
-                   fenced=state.fenced | {attempt})
+                   fenced=state.fenced | {attempt}, unresulted=streak,
+                   broken=state.broken or streak >= BREAKER_THRESHOLD)
 
 
 def evaluate_return(state: TaskState | None, assignment: Assignment) -> ReturnVerdict:
@@ -111,7 +125,15 @@ def evaluate_return(state: TaskState | None, assignment: Assignment) -> ReturnVe
 
 
 def settle_attempt(state: TaskState, attempt: int) -> TaskState:
-    return replace(state, live=state.live - {attempt}, settled=attempt)
+    """A result arrived — a success or a reported failure alike: the streak
+    of attempts without a result ends. An open breaker stays open."""
+    return replace(state, live=state.live - {attempt}, settled=attempt, unresulted=0)
+
+
+def reset_breaker(state: TaskState) -> TaskState:
+    """Close the breaker. The caller must hold a signed operator fact; no
+    automatic path calls this."""
+    return replace(state, unresulted=0, broken=False)
 
 
 def close_task(state: TaskState) -> TaskState:
@@ -121,5 +143,6 @@ def close_task(state: TaskState) -> TaskState:
 __all__ = [
     "Assignment", "TaskState", "ReturnVerdict", "UNFENCED_PREDECESSOR",
     "spawn_refusal", "open_attempt", "fence_attempt", "evaluate_return",
-    "settle_attempt", "close_task",
+    "settle_attempt", "close_task", "reset_breaker", "TASK_CIRCUIT_BROKEN",
+    "BREAKER_THRESHOLD",
 ]

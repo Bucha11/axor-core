@@ -19,6 +19,7 @@ from axor_core.kernel.assignment import (
     evaluate_return,
     fence_attempt,
     open_attempt,
+    reset_breaker,
     settle_attempt,
     spawn_refusal,
 )
@@ -63,10 +64,15 @@ class AssignmentLedger:
         for a in targets:
             if a in state.fenced or state.settled == a or a not in state.live:
                 continue
+            was_broken = state.broken
             state = fence_attempt(state, a)
             done.append(a)
             self._emit(TraceEventKind.ASSIGNMENT_FENCED,
                        {"task_id": task_id, "attempt": a, "reason": reason, "by": by})
+            if state.broken and not was_broken:
+                self._emit(TraceEventKind.TASK_CIRCUIT_BROKEN,
+                           {"task_id": task_id, "attempts": state.unresulted,
+                            "last_attempt": a})
         self._tasks[task_id] = state
         return done
 
@@ -75,6 +81,23 @@ class AssignmentLedger:
         state = self._tasks.get(task_id)
         if state is not None:
             self._tasks[task_id] = close_task(state)
+
+    def reset_breaker(self, task_id: str, authority: object) -> bool:
+        """Close an open breaker — only on a signed operator fact, carried as a
+        host-built ``GovernanceAuthority`` of type ``human_operator``."""
+        from axor_core.contracts.degradation import GovernanceAuthority
+
+        state = self._tasks.get(task_id)
+        if (state is None or not state.broken
+                or not isinstance(authority, GovernanceAuthority)
+                or authority.authority_type != "human_operator"
+                or not authority.authority_id or not authority.reason_code):
+            return False
+        self._tasks[task_id] = reset_breaker(state)
+        self._emit(TraceEventKind.TASK_BREAKER_RESET, {
+            "task_id": task_id, "by": authority.authority_id,
+            "reason": authority.reason_code, "audit_id": authority.audit_id})
+        return True
 
     def fence_all(self, *, reason: str, by: str) -> None:
         """New epoch: every live attempt everywhere is fenced (lead takeover)."""

@@ -50,7 +50,7 @@ from axor_core.contracts.result import (
     TokenUsage,
 )
 from axor_core.contracts.degradation import DegradationLevel  # noqa: E402 — house pattern: this import block sits mid-file
-from axor_core.contracts.trace import TraceConfig, TraceEventKind
+from axor_core.contracts.trace import TraceConfig, TraceEvent, TraceEventKind
 from axor_core.capability.locked import governance_context
 from axor_core.taint.engine import TaintEngine
 from axor_core.taint.causal_root import CausalRoot
@@ -150,7 +150,12 @@ class GovernedNode:
         child_roles: "dict | None" = None,
         max_parallel_children: int | None = None,
         protected_paths: "Sequence[str]" = (),
+        sibling_breaker: int | None = None,
     ) -> None:
+        # plan G8: k rejected (or RESTRICTED) children in one stage stop the stage
+        self._sibling_breaker = sibling_breaker
+        # tool_use_id -> "ok" | "rejected" | "restricted", for the breaker
+        self._child_outcomes: dict[str, str] = {}
         # Files an acceptance check over THIS node's work reads (plan E2): the
         # node may read and run them, never change them. Inherited, widened by
         # every role on the way down that declares its own eval paths.
@@ -379,7 +384,7 @@ class GovernedNode:
 
         async def _spawn_child_callback(
             tool_use_id: str, task: str, context_hint: str, role: str | None = None,
-            assignment: Assignment | None = None,
+            assignment: Assignment | None = None, budget_calls: int | None = None,
         ) -> str:
             from axor_core.errors.exceptions import (
                 ChildNotAllowedError,
@@ -397,15 +402,25 @@ class GovernedNode:
                 node_id=envelope.node_id,
                 sequence=0,
             )
+            seen: dict = {}
             try:
-                return await self._handle_spawn_child(
+                out = await self._handle_spawn_child(
                     intent=child_intent,
                     envelope=envelope,
                     extension_bundle=_ext_bundle,
                     parent_policy=_parent_pol,
                     trace_events=_trace_events,
                     assignment=assignment,
+                    seen=seen,
+                    budget_calls=budget_calls,
                 )
+                if budget_calls is not None:
+                    intent_loop.return_slice(tool_use_id, budget_calls,
+                                             seen.get("spent_calls"))
+                self._child_outcomes[tool_use_id] = (
+                    "rejected" if str(out).startswith("[child rejected by acceptance")
+                    else "restricted" if seen.get("restricted") else "ok")
+                return out
             except (ChildNotAllowedError, MaxDepthExceededError) as e:
                 self._fence_unrun(assignment, "spawn_denied", envelope.node_id)
                 return f"[child spawn denied: {e}]"
@@ -420,6 +435,10 @@ class GovernedNode:
             tool_result_callback=tool_result_callback,
             spawn_callback=_spawn_child_callback,
             assignment_gate=self._assignments.open,
+            sibling_breaker=self._sibling_breaker,
+            child_outcome=lambda tid: self._child_outcomes.get(tid, "ok"),
+            assignment_fence=lambda a, reason: self._fence_unrun(a, reason,
+                                                                 envelope.node_id),
             # _handle_spawn builds the child's engine by inheriting this one
             # (context root, trusted index, integrity mode), so the loop may judge
             # a spawn on what the task visibly carries — see _spawn_taint_reason.
@@ -471,6 +490,8 @@ class GovernedNode:
         # In memory only, for the spawning parent's findings check — never
         # traced (arguments are inputs, and the trace may not persist inputs).
         self.last_approved_calls = list(intent_loop.approved_calls)
+        # calls this node spent, its children's slices net of what they gave back
+        self.last_spent_calls = intent_loop._budget_spent_calls
 
         # ── 7. Export filter ───────────────────────────────────────────────────
         # Apply any budget-imposed export narrowing to the contract before the
@@ -726,6 +747,8 @@ class GovernedNode:
         parent_policy: ExecutionPolicy,
         trace_events: list,
         assignment: Assignment | None = None,
+        seen: dict | None = None,
+        budget_calls: int | None = None,
     ) -> str:
         """
         Handle spawn_child intent — create a child GovernedNode and run it.
@@ -830,7 +853,9 @@ class GovernedNode:
             per_node_degradation=self._per_node_degradation,
             max_intents_per_session=self._max_intents_per_session,
             max_total_spawns=self._max_total_spawns,
-            budget_cap_calls=self._budget_cap_calls,
+            # plan G9: the child enforces the slice it was allocated
+            budget_cap_calls=min((c for c in (budget_calls, self._budget_cap_calls)
+                                  if c is not None), default=None),
             budget_cap_cost=self._budget_cap_cost,
             tool_weights=self._tool_weights,
             default_tool_weight=self._default_tool_weight,
@@ -863,6 +888,7 @@ class GovernedNode:
             protected_paths=(*self._protected_paths,
                              *(role.accept.paths if role is not None
                                and role.accept is not None else ())),
+            sibling_breaker=self._sibling_breaker,
         )
 
         child_cancel = envelope.cancel_token.child_token()
@@ -910,6 +936,24 @@ class GovernedNode:
             # that somehow still arrives from it later is an orphan.
             self._fence_unrun(assignment, "node_stale", envelope.node_id)
             return f"[child failed: node_stale ({type(exc).__name__})]"
+
+        if seen is not None:
+            seen["spent_calls"] = getattr(child_node, "last_spent_calls", None)
+
+        # plan G8: a child that ended at RESTRICTED or above is a fact at the
+        # parent. Only a child with an engine of its own can be told apart — a
+        # shared engine's level is the whole subtree's, not this child's.
+        if (child_degradation is not None
+                and child_degradation is not self._degradation_engine):
+            level = child_degradation.state.level
+            if level >= DegradationLevel.RESTRICTED:
+                if seen is not None:
+                    seen["restricted"] = True
+                trace_events.append(TraceEvent(
+                    kind=TraceEventKind.CHILD_RESTRICTED, node_id=envelope.node_id,
+                    sequence=len(trace_events),
+                    payload={"child_node_id": child_lineage.node_id,
+                             "level": level.name}))
 
         # An executor whose tool calls ran OUTSIDE this node's loop — a CLI agent
         # governed by its own hooks — may report them for the node it ran:

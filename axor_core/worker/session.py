@@ -173,6 +173,7 @@ class GovernedSession:
         records: "dict | None" = None,
         child_roles: "list | dict | None" = None,
         max_parallel_children: int | None = None,
+        sibling_breaker: int | None = None,
     ) -> None:
         # Child roles (axor_core.contracts.roles): the agents/models a spawn may
         # name. Normalised once here so a duplicate name fails at construction.
@@ -180,6 +181,8 @@ class GovernedSession:
 
         self._child_roles = role_roster(child_roles)
         self._max_parallel_children = max_parallel_children
+        # plan G8: this many rejected / restricted children in one stage stop it
+        self._sibling_breaker = sibling_breaker
         # Wall-clock the session was constructed — handed to sentinel in the
         # closed-session record (slow-and-low staging compares session start times).
         self._started_at = time.time()
@@ -1049,6 +1052,7 @@ class GovernedSession:
             per_node_degradation=self._per_node_degradation,
             child_roles=self._child_roles,
             max_parallel_children=self._max_parallel_children,
+            sibling_breaker=self._sibling_breaker,
         )
 
     async def _handle_command(self, raw: str) -> ExecutionResult:

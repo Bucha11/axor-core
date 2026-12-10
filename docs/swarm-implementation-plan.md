@@ -29,7 +29,7 @@ Anchors checked against axor-core `ca20738` and axor-wrap of 2026-12-09.
 | E2, E4, E5 | Eval paths unwritable; eval provenance threshold; held-out evals | **done** — core, axor-wrap (sidecar refusal, pinned eval files, held-out), axor-eval (EVAL_TAMPERED, OVERFIT_TO_VISIBLE_EVAL) |
 | C1–C8 | Checkpoint route: fixed gates checked in the world (axor-eval) and in the agents' context (axor-probe, expected drift); free path between gates; token benchmark in axor-lab | **done** (core C1, C1a, C4–C7; C2 in axor-wrap; C3 in axor-probe; C8 harness in axor-lab, no trials run yet) |
 | W2, W1, W3 | Workspace writes carry the writer's root; unknown writers fail closed; git as an edge | **done** — axor-wrap (`agents/writes.py`, `agents/githooks.py`, sidecar) |
-| G7, G8, L2, L3, G9 | Subtree floor; sibling and retry breakers; stop phases; budget slices | phase 4 |
+| G7, G8, L2, L3, G9 | Subtree floor; sibling and retry breakers; stop phases; budget slices | **done** — core (`kernel/control.py`, assignments, intent loop), axor-wrap (plane session/admission), control plane (`stop_phase`, `GET /{node}/stop-status`) |
 | G6, G10, E6 | Hook-channel auth; governed native subagents; eval strength | phase 5 |
 | L4, L5, O1–O5, W4 | Effect lease, remote spawn, supervisor exit, multi-operator org | phase 6 |
 | M1–M13 | Mass swarms: signed swarm spec, deterministic controllers and slots, selector commands, recycling, continuous route, lane breakers, cohorts, client-side signer | phase 7 |
@@ -456,6 +456,36 @@ wired into the sidecar, the runner's environment and `run_tree`. Tests:
 - **Tests:** each signal only narrows (one property test: no automatic path lowers any
   control coordinate); a respawn loop stops at the third attempt; a stopped subtree with
   one unreachable node shows `unknown`.
+
+### As built · **done**
+
+- The rules are pure, in `axor_core/kernel/control.py`: `narrow` (the join of two
+  control states toward restriction), `floor_for` / `raise_floor` / `floor_denial`,
+  `sibling_trip`, `child_slice` / `slice_refund`, `subtree_stop_status`. Tests:
+  `tests/node/test_tree_control.py`, `tests/node/test_retry_breaker.py`.
+- G7: the floor is a gate in the intent loop, asked of the directives
+  (`level_floor(path)`, optional) for the node's whole ancestry. It does not move the
+  degradation engine, so a floor on one subtree does not leak into siblings that share
+  an engine, and a floor hit is not fed back as a degradation signal. At the adapter
+  `level_floor: {scope, level}` only rises (`rejected_widening` otherwise).
+- G8: `GovernedNode(sibling_breaker=k)`. A batch spawn runs children as tasks; when k
+  of them come back rejected by acceptance, or at RESTRICTED+, the rest are cancelled,
+  their assignments fenced (`sibling_breaker`) and `sibling_breaker_tripped` traced.
+  `child_restricted` is visible only when the child has its own degradation engine;
+  with the shared engine the parent already sits at the child's level.
+- L2: `task_circuit_broken` after three fenced attempts without a result; spawns refused
+  until `reset_breaker` with a `human_operator` authority (`task_breaker_reset`, with
+  the audit id). The breaker never closes itself.
+- L3: the adapter reports `stop_phase` (running / applied / drained) in every
+  heartbeat. "Applied" means stopped with an intent in flight, observed at intent
+  boundaries, so it is an approximation of "a tool is running". The plane stores it
+  (migration 0045) and answers `GET /v1/plane/{node}/stop-status` from traced
+  delegation edges; a node that is stale or never reported the field is `unknown`.
+  The plane restates the rule because it pins a released core.
+- G9: slices cover the call cap only. Each sibling's slice is reserved at spawn
+  (`budget_slice` event, folded by replay), the child runs under
+  `min(slice, own cap)`, and the unused remainder is returned after it finishes. A
+  crashed child refunds nothing. Tokens are still added after the return.
 
 ---
 

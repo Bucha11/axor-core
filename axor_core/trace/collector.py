@@ -453,6 +453,11 @@ _KIND_ALLOWED_PAYLOAD: dict[TraceEventKind, set[str]] = {
     TraceEventKind.EXTENSION_LOADED: {"name", "kind", "source"},
     # assignment fencing and acceptance: identities, digests and verdicts only
     TraceEventKind.ASSIGNMENT_FENCED: {"task_id", "attempt", "reason", "by"},
+    TraceEventKind.TASK_CIRCUIT_BROKEN: {"task_id", "attempts", "last_attempt"},
+    TraceEventKind.CHILD_RESTRICTED: {"child_node_id", "level"},
+    TraceEventKind.BUDGET_SLICE: {"tool_use_id", "reserved", "returned", "used"},
+    TraceEventKind.SIBLING_BREAKER_TRIPPED: {"tool_use_id", "k", "counted", "stopped"},
+    TraceEventKind.TASK_BREAKER_RESET: {"task_id", "by", "reason", "audit_id"},
     TraceEventKind.ORPHAN_RESULT: {"task_id", "attempt", "epoch"},
     # checkpoint route: ids, shas, verdicts; never a question's text
     TraceEventKind.ROUTE_VERSION_APPLIED: {

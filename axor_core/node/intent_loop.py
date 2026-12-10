@@ -168,6 +168,9 @@ class IntentLoop:
         max_intents_per_session: int | None = None,
         max_total_spawns: int | None = None,
         assignment_gate: "Callable[[str], tuple[Any, str | None]] | None" = None,
+        sibling_breaker: int | None = None,
+        child_outcome: "Callable[[str], str] | None" = None,
+        assignment_fence: "Callable[[Any, str], None] | None" = None,
         protected_paths: "tuple[str, ...]" = (),
         budget_cap_calls: int | None = None,
         budget_cap_cost: float | None = None,
@@ -251,6 +254,11 @@ class IntentLoop:
         # refusal). Opens the next attempt of a task, or refuses while an earlier
         # attempt is neither settled nor fenced. None = no fencing (host-wired).
         self._assignment_gate = assignment_gate
+        # plan G8: k rejected / RESTRICTED children of one batch stop the rest
+        self._sibling_breaker = sibling_breaker
+        self._budgets: dict[str, int | None] = {}
+        self._child_outcome = child_outcome
+        self._assignment_fence = assignment_fence
         # Eval paths this node may not change (policy/protected_paths.py, E2).
         self._protected_paths = tuple(protected_paths)
         # Budget: an operator-declared ceiling on APPROVED tool calls per run
@@ -406,12 +414,37 @@ class IntentLoop:
             async for event in self._run_inner(stream, envelope):
                 yield event
         finally:
+            # plan L3: an adapter tracking what is in flight learns the loop ended
+            finished = getattr(self._admission, "finished", None)
+            if callable(finished):
+                try:
+                    finished()
+                except Exception:  # noqa: BLE001 - a notice, never the run
+                    log.debug("admission.finished() raised", exc_info=True)
             aclose = getattr(stream, "aclose", None)
             if aclose is not None:
                 try:
                     await aclose()
                 except Exception:
                     log.debug("executor stream aclose() raised", exc_info=True)
+
+    def _floor_denial(self, tool_name: str, envelope: ExecutionEnvelope) -> str | None:
+        """Plan G7: an operator level floor set on this node or any ancestor.
+        Asked at every intent, so a floor raised mid-run binds the next call.
+        A plane that offers no floors (an older adapter) floors nothing."""
+        ask = getattr(self._directives, "level_floor", None) if self._directives else None
+        if ask is None:
+            return None
+        from axor_core.kernel.control import floor_denial
+
+        lineage = envelope.lineage
+        path = (*(lineage.ancestry_ids if lineage is not None else ()), envelope.node_id)
+        try:
+            floor = ask(path)
+        except Exception:  # noqa: BLE001 - a broken plane floors nothing it cannot say
+            log.warning("directives.level_floor raised; no floor applied", exc_info=True)
+            return None
+        return floor_denial(int(floor), tool_name) if floor else None
 
     def _call_cap(self) -> int | None:
         """The call cap in force now: this loop's own, lowered by the operator's
@@ -854,6 +887,17 @@ class IntentLoop:
                     result=denial_resp.to_tool_result(),
                 )
 
+        # plan G7: an operator floor on this subtree, whether or not this node
+        # has a degradation engine of its own
+        floor_denial = self._floor_denial(tool_name, envelope)
+        if floor_denial is not None:
+            self._record_denial(intent, floor_denial, envelope, "degradation")
+            # not fed to the degradation engine: the operator's own floor is not
+            # a signal about the agent
+            denial_resp = _make_denial_response(floor_denial)
+            return ResolvedIntent(intent=intent, approved=False, reason=floor_denial,
+                                  result=denial_resp.to_tool_result())
+
         # Shared gate denial → ResolvedIntent (records denial + degradation signal).
         def _gate_denial(gd) -> ResolvedIntent:
             self._record_denial(intent, gd.reason, envelope, gd.category)
@@ -1287,7 +1331,8 @@ class IntentLoop:
             reason, assignment = self._gate_spawn(args, payload, envelope, tool_use_id)
             if reason is not None:
                 return _denial_result(tool_name, reason), False
-            return await self._run_child(tool_use_id, args, assignment), True
+            budget = self._reserve_slice(tool_use_id, args, 1, envelope)
+            return await self._run_child(tool_use_id, args, assignment, budget), True
 
         # A batch. Shape first: a malformed batch is denied whole and recorded,
         # before any child counts against a cap.
@@ -1324,13 +1369,78 @@ class IntentLoop:
             outcome.append(entry)
 
         if runs:
+            # plan G9: every sibling's slice is reserved before any starts, so
+            # each gets an even share of what was left when the stage began
+            cap = self._call_cap()
+            spent0 = self._budget_spent_calls
+            from axor_core.kernel.control import child_slice
+
+            share = child_slice(cap, spent0, len(runs))
+            self._budgets = {
+                f"{tool_use_id}#{i}": self._reserve_slice(
+                    f"{tool_use_id}#{i}", a, 1, envelope, share=share)
+                for i, a, _ in runs
+            }
+        if runs and not self._sibling_breaker:
             results = await asyncio.gather(*(
-                self._run_child(f"{tool_use_id}#{index}", child_args, assignment)
+                self._run_child(f"{tool_use_id}#{index}", child_args, assignment,
+                                self._budgets.get(f"{tool_use_id}#{index}"))
                 for index, child_args, assignment in runs
             ))
             for (index, _, _), result in zip(runs, results):
                 outcome[index].update(status="ok", output=result)
+        elif runs:
+            await self._run_batch_with_breaker(tool_use_id, runs, outcome, envelope)
         return {"children": outcome}, any(e["status"] == "ok" for e in outcome)
+
+    async def _run_batch_with_breaker(self, tool_use_id: str, runs: list,
+                                      outcome: list[dict],
+                                      envelope: ExecutionEnvelope) -> None:
+        """Run a batch, stopping it once ``k`` children came back rejected by
+        the parent's check or at RESTRICTED or above (plan G8). The stopped
+        children's attempts are fenced: they produced no result."""
+        import asyncio
+
+        from axor_core.kernel.control import sibling_trip
+
+        tasks = {
+            asyncio.ensure_future(self._run_child(
+                f"{tool_use_id}#{i}", args, a, self._budgets.get(f"{tool_use_id}#{i}"))): (i, a)
+            for i, args, a in runs
+        }
+        finished: list[str] = []
+        pending = set(tasks)
+        tripped = False
+        while pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for t in done:
+                index, _ = tasks[t]
+                outcome[index].update(status="ok", output=t.result())
+                if self._child_outcome is not None:
+                    finished.append(self._child_outcome(f"{tool_use_id}#{index}"))
+            if pending and sibling_trip(finished, self._sibling_breaker):
+                tripped = True
+                break
+        if not tripped:
+            return
+        for t in pending:
+            t.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        stopped = []
+        for t in pending:
+            index, assignment = tasks[t]
+            stopped.append(index)
+            reason = (f"sibling breaker: {self._sibling_breaker} children of this stage "
+                      "were rejected or restricted")
+            outcome[index].update(status="stopped", reason=reason)
+            if assignment is not None and self._assignment_fence is not None:
+                self._assignment_fence(assignment, "sibling_breaker")
+        self._trace_events.append(TraceEvent(
+            kind=TraceEventKind.SIBLING_BREAKER_TRIPPED, node_id=envelope.node_id,
+            sequence=len(self._trace_events),
+            payload={"tool_use_id": tool_use_id, "k": self._sibling_breaker,
+                     "counted": sum(o in ("rejected", "restricted") for o in finished),
+                     "stopped": sorted(stopped)}))
 
     def _gate_spawn(self, args: dict, payload: dict, envelope: ExecutionEnvelope,
                     tool_use_id: str = "") -> tuple[str | None, Any]:
@@ -1402,8 +1512,44 @@ class IntentLoop:
                     f"'{envelope.policy.name}' does not allow a model switch")
         return None
 
+    def _reserve_slice(self, tool_use_id: str, args: dict, siblings: int,
+                       envelope: ExecutionEnvelope, share: int | None = None) -> int | None:
+        """Plan G9: allocate the child's call budget now, out of this node's.
+        The parent pays for the slice at spawn; :meth:`return_slice` gives the
+        unspent part back. Nothing is sliced without a call cap."""
+        from axor_core.kernel.control import child_slice
+
+        requested = args.get("budget_calls")
+        requested = requested if isinstance(requested, int) and requested >= 0 else None
+        if share is None:
+            share = child_slice(self._call_cap(), self._budget_spent_calls, siblings)
+        if share is None:
+            return None
+        if requested is not None:
+            share = min(share, requested)
+        self._budget_spent_calls += share
+        self._trace_events.append(TraceEvent(
+            kind=TraceEventKind.BUDGET_SLICE, node_id=envelope.node_id,
+            sequence=len(self._trace_events),
+            payload={"tool_use_id": tool_use_id, "reserved": share, "returned": 0}))
+        self._slice_node = envelope.node_id
+        return share
+
+    def return_slice(self, tool_use_id: str, reserved: int, used: int | None) -> int:
+        """The child ended: its unspent calls come back to this node."""
+        from axor_core.kernel.control import slice_refund
+
+        back = slice_refund(reserved, used)
+        self._budget_spent_calls -= back
+        self._trace_events.append(TraceEvent(
+            kind=TraceEventKind.BUDGET_SLICE, node_id=getattr(self, "_slice_node", ""),
+            sequence=len(self._trace_events),
+            payload={"tool_use_id": tool_use_id, "reserved": 0, "returned": back,
+                     **({"used": used} if used is not None else {})}))
+        return back
+
     async def _run_child(self, tool_use_id: str, args: dict,
-                         assignment: Any = None) -> Any:
+                         assignment: Any = None, budget: int | None = None) -> Any:
         task = args.get("task", "")
         context_hint = args.get("context_hint", "")
         role = args.get("role")
@@ -1414,6 +1560,8 @@ class IntentLoop:
         # callback (which wired the gate) is asked to take it.
         if assignment is not None:
             extra["assignment"] = assignment
+        if budget is not None:
+            extra["budget_calls"] = budget
         return await self._spawn_callback(tool_use_id, task, context_hint, **extra)
 
     def resolve_spawn_intent(
