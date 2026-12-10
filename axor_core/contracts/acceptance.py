@@ -14,7 +14,10 @@ the record: same digest, attempt not fenced (kernel/acceptance.py).
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
+
+if TYPE_CHECKING:
+    from axor_core.taint.causal_root import CausalRoot
 
 ACCEPT_KINDS = ("findings", "command", "schema", "judge")
 REJECT_ACTIONS = ("retry_narrower", "escalate", "drop", "degrade")
@@ -31,6 +34,15 @@ class AcceptanceSpec:
     ``runner``    who runs it: ``parent`` (default) or a named sandbox.
     ``on_reject`` what a rejection does. Every action is tighten-only.
     ``command``   for ``kind="command"``: what the runner executes.
+    ``paths``     the files the eval reads (globs: ``tests/**``, ``conftest.py``,
+                  ``pytest.ini``). The worker it judges may read and run them,
+                  never change them (policy/protected_paths.py, plan E2).
+    ``held_out``  a part of the eval kept only by the parent's runner — never in
+                  a child's context or workspace (plan E5). Its description; the
+                  content is pinned in ``eval_ref`` by whoever built the spec.
+    ``author_root`` the root of the node that WROTE this eval (plan E4): its
+                  context root at write time. None = operator configuration.
+                  Whoever builds a spec from a node's output must set it.
     """
 
     kind: str
@@ -38,6 +50,9 @@ class AcceptanceSpec:
     runner: str = "parent"
     on_reject: str = "drop"
     command: str = ""
+    paths: tuple[str, ...] = ()
+    held_out: str = ""
+    author_root: "CausalRoot | None" = None
 
     def __post_init__(self) -> None:
         if self.kind not in ACCEPT_KINDS:
@@ -49,6 +64,9 @@ class AcceptanceSpec:
             raise ValueError("acceptance needs an eval_ref (content hash of the eval)")
         if self.kind == "command" and not self.command:
             raise ValueError("a command acceptance needs a command")
+        from axor_core.policy.protected_paths import normalize_patterns
+
+        object.__setattr__(self, "paths", normalize_patterns(self.paths))
 
 
 @dataclass(frozen=True)
@@ -58,6 +76,10 @@ class Observation:
     passed: bool
     output_digest: str
     summary: str = ""
+    # the held-out part's result; None = the spec has none, or it was not run
+    held_out_passed: bool | None = None
+    # the runner found the eval's own files changed in the artifact (plan E1)
+    tampered: bool = False
 
 
 @runtime_checkable
@@ -81,9 +103,20 @@ class AcceptanceRecord:
     accepted: bool
     claim_mismatch: bool = False
     summary: str = ""
+    # visible part passed, held-out part failed: the work fits the tests, not the task
+    overfit_suspected: bool = False
+    eval_tampered: bool = False
+    # provenance of the eval itself at the parent (plan E4): an eval written
+    # under an untrusted root accepts nothing a trusted gate will act on alone
+    eval_tainted: bool = False
+    eval_sources: tuple[str, ...] = ()
 
     def to_payload(self) -> dict:
         return {
+            "overfit_suspected": self.overfit_suspected,
+            "eval_tampered": self.eval_tampered,
+            "eval_tainted": self.eval_tainted,
+            "eval_sources": list(self.eval_sources),
             "eval_ref": self.eval_ref,
             "artifact_digest": self.artifact_digest,
             "task_id": self.task_id,

@@ -457,11 +457,13 @@ _KIND_ALLOWED_PAYLOAD: dict[TraceEventKind, set[str]] = {
     TraceEventKind.CHILD_ACCEPTED: {
         "eval_ref", "artifact_digest", "task_id", "attempt",
         "observed_output_digest", "child_node_id", "runner",
+        "eval_tainted", "eval_sources",
     },
     TraceEventKind.CHILD_REJECTED: {
         "eval_ref", "artifact_digest", "task_id", "attempt",
         "observed_output_digest", "child_node_id", "runner", "claim_mismatch",
         "claim", "summary", "on_reject", "needs_operator", "tightened",
+        "overfit_suspected", "eval_tampered", "eval_tainted", "eval_sources",
     },
 }
 

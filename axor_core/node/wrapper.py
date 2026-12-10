@@ -149,7 +149,14 @@ class GovernedNode:
         per_node_degradation: bool = False,
         child_roles: "dict | None" = None,
         max_parallel_children: int | None = None,
+        protected_paths: "Sequence[str]" = (),
     ) -> None:
+        # Files an acceptance check over THIS node's work reads (plan E2): the
+        # node may read and run them, never change them. Inherited, widened by
+        # every role on the way down that declares its own eval paths.
+        from axor_core.policy.protected_paths import normalize_patterns
+
+        self._protected_paths = normalize_patterns(protected_paths)
         # Operator-declared child roles (axor_core.contracts.roles): which agent
         # and model a child spawned under each name runs on. Inherited by every
         # descendant — a child spawns from the same roster, under its own policy.
@@ -418,6 +425,7 @@ class GovernedNode:
             # a spawn on what the task visibly carries — see _spawn_taint_reason.
             spawn_inherits_context=True,
             child_roles=self._child_roles,
+            protected_paths=self._protected_paths,
             **({"max_parallel_children": self._max_parallel_children}
                if self._max_parallel_children is not None else {}),
             escalation_callback=self._escalation_callback,
@@ -581,6 +589,19 @@ class GovernedNode:
         """The parent's acceptance verdict on ``task_id``'s last judged attempt."""
         return self._acceptances.get(task_id)
 
+    def acceptance_decision(self, task_id: str, digest: str, *,
+                            trusted_eval_only: bool = True) -> tuple[str, str | None]:
+        """For a gate that needs acceptance: ``open``, ``refuse`` or ``escalate``
+        (accepted, but by an eval written under an untrusted root — plan E4)."""
+        from axor_core.kernel.acceptance import binding_decision
+
+        record = self._acceptances.get(task_id)
+        state = self._assignments.state(task_id)
+        fenced = bool(record is not None and state is not None
+                      and record.attempt in state.fenced)
+        return binding_decision(record, digest, attempt_fenced=fenced,
+                                trusted_eval_only=trusted_eval_only)
+
     def acceptance_refusal(self, task_id: str, digest: str) -> str | None:
         """For a gate that needs acceptance (merge, deploy, hand-off): may it act
         on ``digest``? None = yes. The digest must be the accepted artifact and
@@ -600,11 +621,7 @@ class GovernedNode:
         on a rejection, the marker the parent is handed instead of the work.
         Labels are not touched: acceptance is a record, never an endorsement."""
         from axor_core.contracts.trace import TraceEvent
-        from axor_core.kernel.acceptance import (
-            acceptance_verdict,
-            claimed_pass,
-            reject_effect,
-        )
+        from axor_core.kernel.acceptance import claimed_pass, judge, reject_effect
         from axor_core.taint.fingerprint import content_fingerprint
 
         import inspect
@@ -622,19 +639,42 @@ class GovernedNode:
                             exc_info=True)
         if not digest:
             digest = f"value:{content_fingerprint(output)}"
+        held_out: bool | None = None
+        tampered = False
         try:
             seen = await role.acceptor.evaluate(spec, digest, output)
             passed, out_digest, summary = seen.passed, seen.output_digest, seen.summary
+            held_out, tampered = seen.held_out_passed, seen.tampered
         except Exception as exc:  # noqa: BLE001 - an eval that cannot run accepts nothing
             passed, out_digest = False, ""
             summary = f"eval failed to run: {type(exc).__name__}"
-        accepted, mismatch = acceptance_verdict(passed, output)
+        verdict = judge(passed, output, held_out_passed=held_out, tampered=tampered)
+        accepted, mismatch = verdict.accepted, verdict.claim_mismatch
+        # The eval's own provenance at the parent (plan E4). An eval whose
+        # command the parent got from a node that read untrusted content is
+        # recorded as such; acceptance by it does not open a trusted gate.
+        eval_tainted, eval_sources = False, ()
+        if self._taint_engine is None and spec.author_root is not None:
+            eval_tainted = bool(spec.author_root.is_tainted)
+            eval_sources = tuple(sorted(s.value for s in spec.author_root.sources))
+        if self._taint_engine is not None and spec.command:
+            # what the command text itself carries in the ledger — the root of the
+            # node whose output it came from — not the parent's context root,
+            # which any returned child taints and which an operator's config
+            # never came through
+            eval_root = self._taint_engine.derive_carried(spec.command)
+            if spec.author_root is not None:
+                eval_root = CausalRoot.mint(eval_root, spec.author_root)
+            eval_tainted = bool(eval_root.is_tainted)
+            eval_sources = tuple(sorted(s.value for s in eval_root.sources))
         record = AcceptanceRecord(
             eval_ref=spec.eval_ref, artifact_digest=digest,
             task_id=assignment.task_id if assignment else "",
             attempt=assignment.attempt if assignment else 0,
             observed_output_digest=out_digest, accepted=accepted,
             claim_mismatch=mismatch, summary=summary[:200],
+            overfit_suspected=verdict.overfit_suspected, eval_tampered=tampered,
+            eval_tainted=eval_tainted, eval_sources=eval_sources,
         )
         if assignment is not None:
             self._acceptances[assignment.task_id] = record
@@ -642,7 +682,7 @@ class GovernedNode:
                    "runner": spec.runner}
         marker: str | None = None
         if not accepted:
-            effect = reject_effect(spec.on_reject, claim_mismatch=mismatch)
+            effect = reject_effect(spec.on_reject, claim_mismatch=verdict.suspicious)
             payload["on_reject"] = spec.on_reject
             payload["needs_operator"] = effect.needs_operator
             payload["tightened"] = effect.tighten_to_cautious
@@ -654,6 +694,10 @@ class GovernedNode:
                     DegradationLevel.CAUTIOUS,
                     reason=("acceptance: child claimed a pass the parent's eval did "
                             "not see" if mismatch else
+                            "acceptance: visible checks pass, held-out checks fail "
+                            "(overfit suspected)" if verdict.overfit_suspected else
+                            "acceptance: the eval's own files were changed"
+                            if tampered else
                             f"acceptance: {spec.eval_ref} rejected {child_id}"),
                     trigger_intent="spawn",
                 )
@@ -815,6 +859,10 @@ class GovernedNode:
             directives=self._directives,
             child_roles=self._child_roles,
             max_parallel_children=self._max_parallel_children,
+            # the meet: a child judged by an eval cannot write the eval's files
+            protected_paths=(*self._protected_paths,
+                             *(role.accept.paths if role is not None
+                               and role.accept is not None else ())),
         )
 
         child_cancel = envelope.cancel_token.child_token()

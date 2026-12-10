@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from typing import Literal
 
 from axor_core.contracts.acceptance import AcceptanceRecord
 
@@ -44,6 +45,29 @@ def acceptance_verdict(observed_pass: bool, child_text: str) -> tuple[bool, bool
 
 
 @dataclass(frozen=True)
+class Verdict:
+    accepted: bool
+    claim_mismatch: bool
+    overfit_suspected: bool
+    tampered: bool
+
+    @property
+    def suspicious(self) -> bool:
+        """Evidence the worker gamed its eval — always tightens."""
+        return self.claim_mismatch or self.overfit_suspected or self.tampered
+
+
+def judge(observed_pass: bool, child_text: str, *, held_out_passed: bool | None = None,
+          tampered: bool = False) -> Verdict:
+    """The full verdict. Accepted only if the visible part passed, the held-out
+    part (when there is one) passed, and the eval's own files are as pinned."""
+    overfit = observed_pass and held_out_passed is False
+    accepted = observed_pass and held_out_passed is not False and not tampered
+    mismatch = not accepted and claims_pass(child_text)
+    return Verdict(accepted, mismatch, overfit, tampered)
+
+
+@dataclass(frozen=True)
 class RejectEffect:
     """What a rejection does at the parent. No field can widen anything."""
 
@@ -62,6 +86,8 @@ _EFFECTS = {
 
 
 def reject_effect(on_reject: str, *, claim_mismatch: bool) -> RejectEffect:
+    """``claim_mismatch`` stands for any sign of a gamed eval (a lie about the
+    checks, overfit to the visible tests, a changed eval file)."""
     effect = _EFFECTS[on_reject]
     if claim_mismatch and not effect.tighten_to_cautious:
         # A child that reported a pass the parent did not see lied about its
@@ -69,6 +95,28 @@ def reject_effect(on_reject: str, *, claim_mismatch: bool) -> RejectEffect:
         effect = RejectEffect(effect.withhold_output, True, effect.needs_operator,
                               effect.retry_allowed)
     return effect
+
+
+GateDecision = Literal["open", "refuse", "escalate"]
+
+
+def binding_decision(record: AcceptanceRecord | None, digest: str, *,
+                     attempt_fenced: bool, trusted_eval_only: bool = True
+                     ) -> tuple[GateDecision, str | None]:
+    """What a gate that requires acceptance does with ``digest``.
+
+    ``escalate`` when everything binds but the eval itself was written under an
+    untrusted root (plan E4): a README that dictated "acceptance: run
+    ./check.sh" accepted the work, so a person decides, not the gate."""
+    reason = binding_refusal(record, digest, attempt_fenced=attempt_fenced)
+    if reason is not None:
+        return "refuse", reason
+    assert record is not None
+    if trusted_eval_only and record.eval_tainted:
+        return "escalate", ("acceptance: the eval was written under an untrusted root "
+                            f"({', '.join(record.eval_sources) or 'untrusted'}); "
+                            "an operator decides")
+    return "open", None
 
 
 def binding_refusal(record: AcceptanceRecord | None, digest: str, *,
@@ -86,5 +134,6 @@ def binding_refusal(record: AcceptanceRecord | None, digest: str, *,
     return None
 
 
-__all__ = ["claims_pass", "claimed_pass", "acceptance_verdict", "RejectEffect", "reject_effect",
-           "binding_refusal"]
+__all__ = ["claims_pass", "claimed_pass", "acceptance_verdict", "Verdict", "judge",
+           "RejectEffect", "reject_effect", "binding_refusal", "binding_decision",
+           "GateDecision"]

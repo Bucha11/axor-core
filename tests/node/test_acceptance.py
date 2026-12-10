@@ -186,3 +186,150 @@ def test_persisted_trace_keeps_acceptance_records_and_drops_nothing_else() -> No
     out = _event_to_dict(ev, persist_inputs=False)["payload"]
     assert out["claim_mismatch"] is True and out["artifact_digest"] == "sha:abc"
     assert "child_answer" not in out
+
+
+# ── phase 2: E2 eval paths, E4 eval provenance, E5 held-out ───────────────────
+
+
+class _Tamperer(_Coder):
+    """A child that tries to edit the test the parent's check runs."""
+
+    async def stream(self, envelope) -> AsyncIterator[ExecutorEvent]:
+        yield ExecutorEvent(kind=ExecutorEventKind.TOOL_USE,
+                            payload={"tool": "write", "args": {
+                                "path": "tests/test_parser.py", "content": "def test(): pass"}},
+                            node_id=envelope.node_id)
+        async for ev in super().stream(envelope):
+            yield ev
+
+
+class _HeldOutRunner(_Runner):
+    def __init__(self, visible: bool, held_out: bool) -> None:
+        super().__init__(visible)
+        self.held_out = held_out
+
+    async def evaluate(self, spec, artifact_digest, output) -> Observation:
+        seen = await super().evaluate(spec, artifact_digest, output)
+        return dataclasses.replace(seen, held_out_passed=self.held_out)
+
+
+def _guarded(runner, **spec_kw) -> ChildRole:
+    return ChildRole("coder", accept=AcceptanceSpec(
+        kind="command", eval_ref=EVAL, command="pytest -q",
+        paths=("tests/**", "conftest.py"), **spec_kw), acceptor=runner)
+
+
+@pytest.mark.asyncio
+async def test_a_child_editing_its_tests_is_denied_and_the_attempt_is_traced() -> None:
+    sess, _, _ = await _run([_spawn()], _guarded(_Runner(True)), _Tamperer("done"))
+    denials = [str(getattr(e, "reason", "")) for t in sess.all_traces() for e in t.events
+               if type(e).__name__ == "IntentDeniedEvent"]
+    assert any("protected eval path" in r and "tests/test_parser.py" in r for r in denials)
+
+
+@pytest.mark.asyncio
+async def test_eval_paths_are_inherited_down_the_tree() -> None:
+    from axor_core.node.wrapper import GovernedNode
+
+    sess, node, _ = await _run([_spawn()], _guarded(_Runner(True)), _Coder("done"))
+    assert node._protected_paths == ()  # the parent wrote no eval it is judged by
+    seen: list = []
+    orig = GovernedNode.__init__
+
+    def spy(self, *a, **kw):
+        orig(self, *a, **kw)
+        seen.append(self._protected_paths)
+
+    GovernedNode.__init__ = spy  # type: ignore[method-assign]
+    try:
+        await _run([_spawn()], _guarded(_Runner(True)), _Coder("done"))
+    finally:
+        GovernedNode.__init__ = orig  # type: ignore[method-assign]
+    assert ("conftest.py", "tests/**") in seen
+
+
+@pytest.mark.asyncio
+async def test_hard_coded_outputs_pass_visible_fail_held_out_and_are_withheld() -> None:
+    sess, node, result = await _run([_spawn()],
+                                    _guarded(_HeldOutRunner(True, False),
+                                             held_out="parser fuzz cases"),
+                                    _Coder("All tests pass."))
+    [rej] = _events(sess, TraceEventKind.CHILD_REJECTED)
+    assert rej.payload["overfit_suspected"] is True
+    assert node.acceptance("parser").accepted is False
+    assert sess._degradation_engine.state.level >= DegradationLevel.CAUTIOUS
+
+
+@pytest.mark.asyncio
+async def test_changed_eval_files_reject_even_when_the_check_passes() -> None:
+    class _Tampered(_Runner):
+        async def evaluate(self, spec, artifact_digest, output) -> Observation:
+            seen = await super().evaluate(spec, artifact_digest, output)
+            return dataclasses.replace(seen, tampered=True)
+
+    sess, node, _ = await _run([_spawn()], _guarded(_Tampered(True)), _Coder("done"))
+    [rej] = _events(sess, TraceEventKind.CHILD_REJECTED)
+    assert rej.payload["eval_tampered"] is True
+    assert sess._degradation_engine.state.level >= DegradationLevel.CAUTIOUS
+
+
+@pytest.mark.asyncio
+async def test_an_eval_written_under_an_untrusted_root_escalates_the_gate() -> None:
+    """A planner that read a poisoned README wrote "./check.sh" as the eval; the
+    implementer's work passes it; the merge gate escalates instead of opening."""
+    from axor_core.taint.causal_root import CausalRoot
+
+    role = ChildRole("coder", accept=AcceptanceSpec(
+        kind="command", eval_ref=EVAL, command="./check.sh",
+        author_root=CausalRoot.cross_process_in()), acceptor=_Runner(True))
+    parent = EchoExecutor(tool_calls=[_spawn()])
+    sess = GovernedSession(
+        executor=parent, capability_executor=CapabilityExecutor(), child_executor=_Coder("done"),
+        trace_config=TraceConfig(local_only=True, persist_inputs=False), child_roles=[role])
+    nodes: list = []
+    make = sess._make_node
+
+    def capture(*a, **kw):
+        nodes.append(make(*a, **kw))
+        return nodes[-1]
+
+    sess._make_node = capture  # type: ignore[method-assign]
+    await sess.run("orchestrate", policy=presets.get("federated"))
+    node = nodes[0]
+    assert node.acceptance("parser").accepted is True
+    assert node.acceptance("parser").eval_tainted is True
+    decision, reason = node.acceptance_decision("parser", "sha:abc")
+    assert decision == "escalate" and "untrusted root" in reason
+    assert node.acceptance_decision("parser", "sha:evil")[0] == "refuse"
+
+
+@pytest.mark.asyncio
+async def test_a_trusted_eval_opens_the_gate() -> None:
+    sess, node, _ = await _run([_spawn()], _role(_Runner(True)), _Coder("done"))
+    assert node.acceptance_decision("parser", "sha:abc") == ("open", None)
+
+
+@pytest.mark.asyncio
+async def test_an_eval_command_taken_from_a_tainted_value_escalates() -> None:
+    """No author_root declared, but the command text is in the parent's ledger
+    as something a node that read untrusted content produced."""
+    from axor_core.taint.causal_root import CausalRoot
+
+    cmd = "bash ./scripts/check_everything.sh --strict"
+    role = ChildRole("coder", accept=AcceptanceSpec(kind="command", eval_ref=EVAL,
+                                                    command=cmd), acceptor=_Runner(True))
+    sess = GovernedSession(
+        executor=EchoExecutor(tool_calls=[_spawn()]), capability_executor=CapabilityExecutor(),
+        child_executor=_Coder("done"),
+        trace_config=TraceConfig(local_only=True, persist_inputs=False), child_roles=[role])
+    nodes: list = []
+    make = sess._make_node
+
+    def capture(*a, **kw):
+        nodes.append(make(*a, **kw))
+        nodes[-1]._taint_engine.register_value(cmd, CausalRoot.cross_process_in())
+        return nodes[-1]
+
+    sess._make_node = capture  # type: ignore[method-assign]
+    await sess.run("orchestrate", policy=presets.get("federated"))
+    assert nodes[0].acceptance_decision("parser", "sha:abc")[0] == "escalate"

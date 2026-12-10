@@ -168,6 +168,7 @@ class IntentLoop:
         max_intents_per_session: int | None = None,
         max_total_spawns: int | None = None,
         assignment_gate: "Callable[[str], tuple[Any, str | None]] | None" = None,
+        protected_paths: "tuple[str, ...]" = (),
         budget_cap_calls: int | None = None,
         budget_cap_cost: float | None = None,
         tool_weights: "dict[str, float] | None" = None,
@@ -250,6 +251,8 @@ class IntentLoop:
         # refusal). Opens the next attempt of a task, or refuses while an earlier
         # attempt is neither settled nor fenced. None = no fencing (host-wired).
         self._assignment_gate = assignment_gate
+        # Eval paths this node may not change (policy/protected_paths.py, E2).
+        self._protected_paths = tuple(protected_paths)
         # Budget: an operator-declared ceiling on APPROVED tool calls per run
         # (spec §15). Enforced HERE at the loop boundary — the same cap the replay
         # kernel checks (axor_core.kernel.replay.evaluate_call, category="budget"),
@@ -652,6 +655,25 @@ class IntentLoop:
         if decision.kind == PolicyDecisionKind.DENY:
             self._record_denial(intent, decision.reason, envelope, "capability")
             denial_resp = _make_denial_response(decision.reason)
+            self._record_degradation_signal(intent, denial_resp)
+            return ResolvedIntent(
+                intent=intent,
+                approved=False,
+                reason=decision.reason,
+                result=denial_resp.to_tool_result(),
+            )
+
+        # Eval paths (plan E2): the work an acceptance check judges may not
+        # change the check. A denial, recorded — tampering is visible as an
+        # attempt, not only prevented.
+        protected = None
+        if self._protected_paths:
+            from axor_core.policy.protected_paths import protected_refusal
+
+            protected = protected_refusal(tool_name, tool_args, self._protected_paths)
+        if protected is not None:
+            self._record_denial(intent, protected, envelope, "capability")
+            denial_resp = _make_denial_response(protected, "capability")
             self._record_degradation_signal(intent, denial_resp)
             return ResolvedIntent(
                 intent=intent,
