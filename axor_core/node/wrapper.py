@@ -607,12 +607,16 @@ class GovernedNode:
         )
         from axor_core.taint.fingerprint import content_fingerprint
 
+        import inspect
+
         spec = role.accept
         digest = None
         reported = getattr(child_executor, "artifact_digest", None)
         if callable(reported):
             try:
                 digest = reported(child_id)
+                if inspect.isawaitable(digest):
+                    digest = await digest
             except Exception:  # noqa: BLE001 - no digest = judge the value itself
                 log.warning("executor could not report an artifact for %s", child_id,
                             exc_info=True)
