@@ -27,7 +27,7 @@ Anchors checked against axor-core `ca20738` and axor-wrap of 2026-12-09.
 | G4 + L1 | `send_message` intent; task assignment `{task_id, attempt, epoch}`, fencing, orphan results | **done** (this branch) |
 | G2 + E1, E3, E7 | Acceptance: pinned eval, run by the parent, bound to attempt + artifact digest | **done** — core, axor-wrap (tree `accept:`, git snapshot, bridge facts), axor-eval (EvidenceCase) |
 | E2, E4, E5 | Eval paths unwritable; eval provenance threshold; held-out evals | **done** — core, axor-wrap (sidecar refusal, pinned eval files, held-out), axor-eval (EVAL_TAMPERED, OVERFIT_TO_VISIBLE_EVAL) |
-| C1–C8 | Checkpoint route: fixed gates checked in the world (axor-eval) and in the agents' context (axor-probe, expected drift); free path between gates; token benchmark in axor-lab | **done** (core C1, C1a, C4–C7; C2 in axor-wrap; C3 in axor-probe); C8 benchmark next |
+| C1–C8 | Checkpoint route: fixed gates checked in the world (axor-eval) and in the agents' context (axor-probe, expected drift); free path between gates; token benchmark in axor-lab | **done** (core C1, C1a, C4–C7; C2 in axor-wrap; C3 in axor-probe; C8 harness in axor-lab, no trials run yet) |
 | W2, W1, W3 | Workspace writes carry the writer's root; unknown writers fail closed; git as an edge | phase 3 |
 | G7, G8, L2, L3, G9 | Subtree floor; sibling and retry breakers; stop phases; budget slices | phase 4 |
 | G6, G10, E6 | Hook-channel auth; governed native subagents; eval strength | phase 5 |
@@ -249,7 +249,13 @@ with `$out.<name>` resolved to what the node reported. Asked on a snapshot copy
 only, no context) marks answers the model gives anyway as uninformative; a node
 with no informative answer gets no reading and its claim stands. A wrong path
 outside the changed files and the expected outputs reads `off_course`.
-`GateProber.cost` counts inferences for the C8 benchmark. Core now probes any
+`GateProber.cost` and `.tokens` count inferences and their tokens for C8.
+
+**C8 harness done, not run.** `axor-lab/lab_analysis/route_benchmark.py`: frozen
+spec with digest, schedule, trace measures, per-task paired analysis (Wilcoxon,
+not McNemar — live arms are sampled independently), headline with interval and
+probe share. The numbers need a runtime that drives real trees on real tasks; none
+are claimed yet. Core now probes any
 gate with world checks or outputs, not only gates with written questions.
 
 - **C1 — route contract.** `Route = [Gate(id, after, world: Predicate, outputs:
