@@ -32,7 +32,7 @@ Anchors checked against axor-core `ca20738` and axor-wrap of 2026-12-09.
 | G7, G8, L2, L3, G9 | Subtree floor; sibling and retry breakers; stop phases; budget slices | phase 4 |
 | G6, G10, E6 | Hook-channel auth; governed native subagents; eval strength | phase 5 |
 | L4, L5, O1–O5, W4 | Effect lease, remote spawn, supervisor exit, multi-operator org | phase 6 |
-| M1–M12 | Mass swarms: signed swarm spec, deterministic controllers and slots, selector commands, recycling, continuous route, lane breakers, cohorts | phase 7 |
+| M1–M13 | Mass swarms: signed swarm spec, deterministic controllers and slots, selector commands, recycling, continuous route, lane breakers, cohorts, client-side signer | phase 7 |
 
 ---
 
@@ -405,8 +405,9 @@ Product behaviour and UI: control-plane `swarm-fleet-v0.1.md`.
   per lane and per agent), agent lifetime, route mode, probe sampling. A new spec
   version is config and may widen; commands only narrow (protocol §3 lattice,
   extended with `replicas`, `open_prs`, `usd_per_hour` as decrease-only keys).
-- **M2 — controllers, not lead agents.** A swarm controller (one process, a federation
-  node, no model) parents lane controllers, which hold slots. Reconcile loop: spec vs
+- **M2 — controllers, not lead agents.** A swarm controller (one process, no model,
+  hosted by us — decided; it holds no federation key) parents lane controllers, which
+  hold slots. Reconcile loop: spec vs
   heartbeats → `slot_spawn` / `slot_recycle` / `slot_fence` trace events, replayable.
   Agents cannot spawn: `remote_spawn` stays non-delegable and local spawn is off in
   templates by default; "more hands" is a proposal (a spec diff carrying the
@@ -444,12 +445,26 @@ Product behaviour and UI: control-plane `swarm-fleet-v0.1.md`.
 - **M10 — sampled probes.** Author and reviewer at each merge; k random lane agents
   every N lane merges; shared wrong answers traced through the taint graph. Probe cost
   reported separately.
-- **M11 — telemetry at scale.** Agents heartbeat to their lane controller; the plane
+- **M11 — telemetry at scale.** Agents heartbeat to their host daemon, which batches
+  per machine to the lane controller over the relay; the plane
   gets lane aggregates every T and exceptions immediately; full traces stay with the
   operator and are pulled on demand. The controller is a tree node, not a plane
   intermediary: it cannot forge (agents verify operator signatures) or widen (the
   lattice is enforced at the agent). Answers the open 100+ node SSE question (spec v2
   Ch.4) for swarms.
+- **M13 — client-side signer.** Launch is from the UI; the controller runs in our
+  cloud; the federation key, all agents, code, gate checks and merges stay with the
+  client. Every effect the controller wants is an order the client's `axor signer`
+  signs only if it fits the operator-signed spec: spawn within `replicas`, pools and
+  template version; leases only to agents it signed a spawn for; merge only of a
+  commit whose client-side gate passed; lane digest only from gate events. A bare KMS
+  would sign anything, so the signer always fronts it. Our outage: the signer renews
+  leases of running agents up to `offline_grace`, signs no new spawns or merges.
+  Hosts run `axor-wrap host` and talk over the remote-sessions relay (outbound only).
+  Tests: a controller order to spawn beyond `replicas`, on a host outside the pools,
+  or to merge a commit with no passing gate is refused and logged; with the plane
+  unreachable, running agents keep effects until `offline_grace`, then lose them,
+  and no new slot starts.
 - **M12 — cohorts.** A template version rolls out to a random share of a lane's slots;
   cohorts are compared within the same lane and period (gate pass rate, false claims,
   $ per merged PR, stale-picture rate); promote by spec version, roll back by command.
@@ -483,7 +498,7 @@ G4+L1 ──► L2, L3 ──► L4, L5 ──► O1–O5
 G2 ──► G8
 G2+E1/E3 ──► C1, C2 ──► C4 ──► C5, C6, C7 ──► C8
 C3 (axor-probe, independent; can start now) ──► C4
-L1, L2, L4 ──► M2, M3 ──► M4, M5 ──► M6, M9, M11 ──► M12
+L1, L2, L4 ──► M2, M3, M13 ──► M4, M5 ──► M6, M9, M11 ──► M12
 C1–C6 ──► M7, M8, M10
 ```
 
