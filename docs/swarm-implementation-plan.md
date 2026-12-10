@@ -23,9 +23,9 @@ Anchors checked against axor-core `ca20738` and axor-wrap of 2026-12-09.
 | Id | Item | Status |
 |---|---|---|
 | G3 | Envelope labels checked against the sender's ledger | **done** (this branch) |
-| G1 | Trees run with `integrity_default="context"` | **done upstream** (0.13) — regression test only |
+| G1 | Trees run with `integrity_default="context"` | **done** — guard in axor-wrap `tests/test_integrity_default.py` |
 | G4 + L1 | `send_message` intent; task assignment `{task_id, attempt, epoch}`, fencing, orphan results | **done** (this branch) |
-| G2 + E1, E3, E7 | Acceptance: pinned eval, run by the parent, bound to attempt + artifact digest | **core done** (this branch); bridge, tree `accept:` and EvidenceCase in axor-wrap / axor-eval |
+| G2 + E1, E3, E7 | Acceptance: pinned eval, run by the parent, bound to attempt + artifact digest | **done** — core, axor-wrap (tree `accept:`, git snapshot, bridge facts), axor-eval (EvidenceCase) |
 | E2, E4, E5 | Eval paths unwritable; eval provenance threshold; held-out evals | phase 2 |
 | C1–C8 | Checkpoint route: fixed gates checked in the world (axor-eval) and in the agents' context (axor-probe, expected drift); free path between gates; token benchmark in axor-lab | phase 2b |
 | W2, W1, W3 | Workspace writes carry the writer's root; unknown writers fail closed; git as an edge | phase 3 |
