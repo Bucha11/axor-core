@@ -26,7 +26,7 @@ Anchors checked against axor-core `ca20738` and axor-wrap of 2026-12-09.
 | G1 | Trees run with `integrity_default="context"` | **done** — guard in axor-wrap `tests/test_integrity_default.py` |
 | G4 + L1 | `send_message` intent; task assignment `{task_id, attempt, epoch}`, fencing, orphan results | **done** (this branch) |
 | G2 + E1, E3, E7 | Acceptance: pinned eval, run by the parent, bound to attempt + artifact digest | **done** — core, axor-wrap (tree `accept:`, git snapshot, bridge facts), axor-eval (EvidenceCase) |
-| E2, E4, E5 | Eval paths unwritable; eval provenance threshold; held-out evals | **core done**; axor-wrap sidecar + tree in progress |
+| E2, E4, E5 | Eval paths unwritable; eval provenance threshold; held-out evals | **done** — core, axor-wrap (sidecar refusal, pinned eval files, held-out), axor-eval (EVAL_TAMPERED, OVERFIT_TO_VISIBLE_EVAL) |
 | C1–C8 | Checkpoint route: fixed gates checked in the world (axor-eval) and in the agents' context (axor-probe, expected drift); free path between gates; token benchmark in axor-lab | phase 2b |
 | W2, W1, W3 | Workspace writes carry the writer's root; unknown writers fail closed; git as an edge | phase 3 |
 | G7, G8, L2, L3, G9 | Subtree floor; sibling and retry breakers; stop phases; budget slices | phase 4 |
@@ -147,6 +147,15 @@ Tests: `tests/kernel/test_acceptance.py`, `tests/node/test_acceptance.py`.
 ---
 
 ## Phase 2 — the eval itself
+
+**Done.** `policy/protected_paths.py` is the one predicate (in-process loop and
+axor-wrap sidecar). Protected paths ride down the tree as a `GovernedNode`
+kwarg rather than through `_validate_child_policy`, which has no path scope.
+E4: `AcceptanceSpec.author_root` is the declared author root; the parent's
+ledger match on the command text is a second signal, blind to values under 12
+characters. `GovernedNode.acceptance_decision` → open / refuse / escalate.
+E5: the held-out dir lives outside the workspace and enters only the parent's
+clean worktree, as `.axor_held_out/`.
 
 ### E2 — eval paths out of the worker's reach
 
