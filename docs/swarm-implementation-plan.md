@@ -32,7 +32,7 @@ Anchors checked against axor-core `ca20738` and axor-wrap of 2026-12-09.
 | G7, G8, L2, L3, G9 | Subtree floor; sibling and retry breakers; stop phases; budget slices | **done** — core (`kernel/control.py`, assignments, intent loop), axor-wrap (plane session/admission), control plane (`stop_phase`, `GET /{node}/stop-status`) |
 | G6, G10, E6 | Hook-channel auth; governed native subagents; eval strength | **done** — core (E6 verdict), axor-wrap (`agents/channel.py`, sidecar, runner, tree `swarm:`, accept `baseline`/`mutants`) |
 | L4, L5, O1–O5, W4 | Effect lease, remote spawn, supervisor exit, multi-operator org | **done** (O5 gate only) — core (`kernel/lease.py`, `kernel/org.py`, `federation/org.py`, intent loop, node), axor-wrap (`plane/org.py`, sidecar W4, runner exits), control plane (`exited` phase) |
-| M1–M13 | Mass swarms: signed swarm spec, deterministic controllers and slots, selector commands, recycling, continuous route, lane breakers, cohorts, client-side signer | phase 7 |
+| M1–M13 | Mass swarms: signed swarm spec, deterministic controllers and slots, selector commands, recycling, continuous route, lane breakers, cohorts, client-side signer | **decisions done in core** (`kernel/swarm.py`, `federation/swarm.py`, `swarm/`); hosts, relay and the plane's fleet view not built |
 
 ---
 
@@ -700,6 +700,67 @@ Product behaviour and UI: control-plane `swarm-fleet-v0.1.md`.
 - **M12 — cohorts.** A template version rolls out to a random share of a lane's slots;
   cohorts are compared within the same lane and period (gate pass rate, false claims,
   $ per merged PR, stale-picture rate); promote by spec version, roll back by command.
+
+### As built · decisions in core; transport and UI not built
+
+What exists is every decision the swarm makes, as pure functions over plain
+data, plus the controller, signer, merge queue and digest that call them.
+Tests: `tests/swarm/test_swarm.py`, `tests/swarm/test_digest.py` — each item
+of "Tests that fail today" below has one, run in-process.
+
+- M1: `kernel.swarm.parse_spec` fails closed (unknown breakers, a template with
+  `allow_spawn`, a gate host in an agent pool). Signed values are integers:
+  money in cents, time in seconds. A spec version must be newer and of the
+  same swarm (`spec_transition_refusal`); its operator signature is checked in
+  `federation.swarm.SwarmTrust`.
+- M2/M3: `swarm.controller.SwarmController` — no model, no federation key.
+  `reconcile` is deterministic (lanes by name, slots by index): fence a live
+  attempt whose lease plus grace ran out, recycle on stop / lifetime /
+  recycle command / scale-down, spawn the next attempt in empty slots under
+  replicas unless the lane is paused, stopped, draining, tripped or the budget
+  is spent. Placement: most free capacity, never a gate host or a down host. A
+  heartbeat renews only the attempt the slot holds; a fenced attempt's beat is
+  an orphan. `agent_spawn` refuses and files a spec proposal with the
+  proposer's spawn labels.
+- M4/M5: selectors over spawn labels only (`labels_match`); an agent checks a
+  command with `federation.swarm.addressed`. Closed command set; `replicas`,
+  `open_prs` and `usd_per_hour` only move down (`scale_down`, `throttle`);
+  `resume` lifts exactly the pause it names, never a stop or quarantine.
+- M6: lifetime in turns, seconds and tokens; recycle and respawn in one tick.
+  Early recycle on a stale-picture probe is a `recycle` command over the
+  agent's slot — nothing samples probes automatically yet.
+- M6a: `swarm.digest` — layer 1 from the AST (signatures with argument names
+  only, no defaults; imports, calls, depends-on/used-by, coverage given by the
+  caller), byte-identical under JCS. The summarizer reads layer 1 only. A
+  description outside the schema, with a role over 120 chars, or citing a
+  name or edge layer 1 does not have falls back to layer 1. Not built: the
+  model call itself, the cache of unchanged files, and the cohort check that
+  decides whether layer 2 becomes a lane's default.
+- M7/M8: `kernel.swarm.gate_refusal` and `swarm.merge.MergeQueue` — one merge
+  at a time, each gated on the PR rebased onto current main; a result for an
+  older base is refused; deck and code together are refused, a deck PR only
+  adds without an operator signature, every deck item carries author and
+  lane; a post-merge failure halts the queue and proposes a revert. Not built:
+  the gate runner process, held-out milestones and the deck/held-out
+  divergence job.
+- M9: `breaker_trips` — thresholds per lane in the spec; a trip stops the
+  lane's new attempts and raises one inbox entry; `lift_breaker` needs an
+  operator signature. Counting the stats (refusal rates etc.) is the caller's.
+- M10–M12: `probe_sample` and `cohort_of` choose by hash (replayable, nobody
+  picks); `lane_aggregate` splits lane aggregates from exceptions. Not built:
+  host daemons, per-machine batching over the relay, and the plane's lane
+  view (`swarm-fleet-v0.1.md`).
+- M13: `federation.swarm.SwarmSigner` signs a controller order only if
+  `order_refusal` passes: spawn within effective replicas, a pool host, a spec
+  template version, never a gate host; a lease only for an agent it signed a
+  spawn for; a merge only on a `pass` signed by the spec's gate key for that PR
+  and `base_sha` equal to main. Plane silent for more than 30 s: no new spawns
+  or merges; for more than `offline_grace`: no lease renewals. Every refusal is
+  logged. Not built: `axor-wrap host`, the relay transport, and a KMS behind
+  the signer.
+- Replay: the controller records each tick's inputs (`swarm_tick`), each spec
+  version and each applied command; `swarm.controller.replay` re-decides every
+  tick and reports any `slot_*` event it does not reproduce.
 
 **Tests that fail today:**
 

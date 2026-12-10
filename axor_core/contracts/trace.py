@@ -40,6 +40,14 @@ class TraceEventKind(str, Enum):
     LEASE_GRANTED = "lease_granted"               # plan L4: effect authority to a child
     LEASE_EXPIRED = "lease_expired"               # plan L4: this node's lease ran out
     NODE_EXITED = "node_exited"                   # plan L5: a supervisor saw the exit
+    SWARM_SPEC_APPLIED = "swarm_spec_applied"     # plan M1: a signed spec version
+    SWARM_COMMAND_APPLIED = "swarm_command_applied"  # plan M5: a signed narrowing
+    SWARM_TICK = "swarm_tick"                     # plan M2: the inputs of one reconcile
+    SLOT_SPAWN = "slot_spawn"                     # plan M2/M3: a slot's next attempt
+    SLOT_RECYCLE = "slot_recycle"                 # plan M6: an attempt ended on purpose
+    SLOT_FENCE = "slot_fence"                     # plan M3: an attempt whose lease ran out
+    SWARM_BREAKER_TRIPPED = "swarm_breaker_tripped"  # plan M9: tighten-only
+    SWARM_ORDER_REFUSED = "swarm_order_refused"   # plan M13: the signer said no
     SIBLING_BREAKER_TRIPPED = "sibling_breaker_tripped"  # plan G8: a stage was stopped
     TASK_BREAKER_RESET = "task_breaker_reset"     # closed again by an operator
     ORPHAN_RESULT = "orphan_result"
