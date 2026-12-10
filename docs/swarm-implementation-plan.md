@@ -895,6 +895,17 @@ of "Tests that fail today" below has one, run in-process.
   inbox with quarantine buttons for the agents' slots. A FLAGGED resource an
   agent touched joins its `flagged_reads`, so its PRs need a review. P2 counts
   distinct origins per host, not across hosts: hosts send no evidence.
+- Hosts at the gate's edge (axor-sentinel `PeerReputation`, observe-only): a
+  document a host's own pinned key signed but that asserts another host's
+  spawn labels is `assertion_forged` (and a `peer_signal` inbox entry); a
+  probe answer nobody asked that agent for, or a reveal nobody asked that
+  host for, is `send_denied` — a late or twice-delivered answer to a probe
+  that was answered or ran out is not. A document claiming a host but failing
+  its pinned key names nobody (the name is the forger's choice): it is only
+  counted, as `unverified[host]`, never heat. The gate sends
+  `peer_reputation {hosts: {score, signals}, unverified}` to the controller
+  on each change; the fleet view puts it beside each host. Nothing more is
+  refused because of it.
 - Main before launch (§10.3 "invariants hold on main"): the gate runs without
   a spec (`axor-wrap swarm gate --swarm <id>`), checks main's invariants and
   signs `{type: main, main_sha, invariants, invariants_failed}`; it posts that
