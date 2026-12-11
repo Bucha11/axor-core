@@ -434,8 +434,8 @@ class Slot:
 
     def labels(self, spec: SwarmSpec) -> dict:
         lane = spec.lane(self.lane)
-        runtime = Runtime() if lane is None else (
-            lane.cohort_runtime if self.cohort and lane.cohort_runtime else lane.runtime)
+        runtime = Runtime() if lane is None else runtime_for(
+            lane, self.template_version or spec.template_version)
         return {"lane": self.lane, "slot": self.key, "host": self.host or "",
                 "template": f"{spec.template}@{self.template_version or ''}",
                 "cohort": self.cohort or "base", **runtime.labels()}
@@ -459,6 +459,14 @@ class Decision:
             out.update(host=self.host, template_version=self.template_version,
                        cohort=self.cohort)
         return out
+
+
+def runtime_for(lane: Lane, template_version: str) -> Runtime:
+    """What a slot of ``lane`` on ``template_version`` runs: its cohort's
+    runtime on the cohort's version, else the lane's."""
+    if lane.cohort_runtime is not None and template_version == lane.cohort_version:
+        return lane.cohort_runtime
+    return lane.runtime
 
 
 def cohort_of(spec: SwarmSpec, lane: Lane, index: int, attempt: int) -> str | None:
@@ -854,6 +862,15 @@ def order_refusal(spec: SwarmSpec, ov: Overrides, order: Mapping, *, now: int,
             return f"signer: host {host!r} is in none of the spec's pools"
         if order.get("template_version") not in spec.versions():
             return f"signer: template version {order.get('template_version')!r} is not in the spec"
+        lane_spec = spec.lane(lane)
+        assert lane_spec is not None
+        runtime = runtime_for(lane_spec, str(order.get("template_version") or ""))
+        labels = order.get("labels") or {}
+        for key, want in runtime.labels().items():
+            if str(labels.get(key, "")) != want:
+                # what the agent runs on is the spec's, never the controller's word
+                return (f"signer: {key} {labels.get(key)!r} is not what lane '{lane}' runs "
+                        f"in spec v{spec.version} ({want!r})")
         live = sum(1 for ln in spawned.values() if ln == lane)
         if live >= effective_replicas(spec, ov, lane):
             return (f"signer: lane '{lane}' already runs {live} of "
@@ -951,6 +968,7 @@ __all__ = [
     "reconcile",
     "review_count",
     "review_refusal",
+    "runtime_for",
     "selector_refusal",
     "spec_transition_refusal",
 ]
