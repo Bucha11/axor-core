@@ -14,6 +14,7 @@ whole seconds. Pure and stdlib-only (Rule 0).
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
@@ -23,6 +24,10 @@ from fnmatch import fnmatchcase
 # Keys a command may only lower (protocol §3 lattice, extended for swarms).
 DECREASE_ONLY = ("replicas", "open_prs", "usd_per_hour")
 ROUTE_MODES = ("continuous", "checkpoint")
+# the coding agents a slot may run (axor-wrap starts them; "" = its host's own command)
+AGENT_KINDS = ("claude-code", "qwen-code", "codex")
+_MODEL = re.compile(r"^[A-Za-z0-9._:/~\[\]-]{1,80}$")
+_PROVIDER = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 REVIEW_MODES = ("any", "other_lane")
 
 
@@ -45,6 +50,38 @@ def _str(doc: Mapping, key: str) -> str:
 
 
 @dataclass(frozen=True)
+class Runtime:
+    agent: str = ""
+    provider: str = ""
+    model: str = ""
+
+    def labels(self) -> dict[str, str]:
+        return {"agent": self.agent, "provider": self.provider, "model": self.model}
+
+
+def _runtime(raw: Mapping, prefix: str, base: Runtime | None = None) -> Runtime | None:
+    """A lane's (prefix "") or its cohort's (prefix "cohort_") runtime; for a
+    cohort, None when it names none of the three (it runs the lane's)."""
+    keys = [f"{prefix}{k}" for k in ("agent", "provider", "model")]
+    if base is not None and not any(k in raw for k in keys):
+        return None
+    base = base or Runtime()
+    agent, provider, model = (raw.get(k, getattr(base, k[len(prefix):])) for k in keys)
+    for key, value in zip(keys, (agent, provider, model), strict=True):
+        if not isinstance(value, str):
+            raise SpecError(f"'{key}' must be a string")
+    if agent and agent not in AGENT_KINDS:
+        raise SpecError(f"'{keys[0]}' must be one of {AGENT_KINDS}")
+    if provider and not _PROVIDER.match(provider):
+        raise SpecError(f"'{keys[1]}' is a provider id (anthropic, qwen, openrouter, …)")
+    if model and not _MODEL.match(model):
+        raise SpecError(f"'{keys[2]}' is a plain model name, at most 80 characters")
+    if (provider or model) and not agent:
+        raise SpecError(f"'{keys[1]}' and '{keys[2]}' need '{keys[0]}': the agent that runs them")
+    return Runtime(agent, provider, model)
+
+
+@dataclass(frozen=True)
 class Lane:
     name: str
     replicas: int
@@ -54,6 +91,11 @@ class Lane:
     cohort_version: str | None = None
     cohort_share: int = 0         # percent, 0..100
     review: str = "any"           # who may review its PRs: any | other_lane
+    # what runs in its slots: the coding agent, the provider its model is
+    # bought from (a preset id: anthropic, qwen, deepseek, openrouter, …) and
+    # the model. "" leaves it to the host. A cohort may run another one.
+    runtime: Runtime = field(default_factory=lambda: Runtime())
+    cohort_runtime: Runtime | None = None
 
 
 @dataclass(frozen=True)
@@ -146,9 +188,14 @@ def parse_spec(doc: Mapping) -> SwarmSpec:
         review = raw.get("review", "any")
         if review not in REVIEW_MODES:
             raise SpecError(f"'review' must be one of {REVIEW_MODES}")
+        runtime = _runtime(raw, "")
+        assert runtime is not None
+        cohort_runtime = _runtime(raw, "cohort_", runtime)
+        if cohort_runtime is not None and not cohort:
+            raise SpecError("a cohort's agent, provider or model needs 'cohort_version'")
         lanes.append(Lane(_str(raw, "name"), _int(raw, "replicas"), str(raw.get("focus", "")),
                           _int(raw, "open_prs", default=0), cohort, share if cohort else 0,
-                          str(review)))
+                          str(review), runtime, cohort_runtime))
     if not lanes:
         raise SpecError("a swarm has at least one lane")
     if len({ln.name for ln in lanes}) != len(lanes):
@@ -226,7 +273,7 @@ def spec_transition_refusal(current: SwarmSpec | None, new: SwarmSpec) -> str | 
 
 # ── M4: labels from spawn, selectors over them ────────────────────────────────
 
-SELECTOR_KEYS = ("lane", "cohort", "template", "host", "slot")
+SELECTOR_KEYS = ("lane", "cohort", "template", "host", "slot", "agent", "provider", "model")
 
 
 def selector_refusal(selector: Mapping) -> str | None:
@@ -386,9 +433,12 @@ class Slot:
         return self.agent is not None and not self.finished
 
     def labels(self, spec: SwarmSpec) -> dict:
+        lane = spec.lane(self.lane)
+        runtime = Runtime() if lane is None else (
+            lane.cohort_runtime if self.cohort and lane.cohort_runtime else lane.runtime)
         return {"lane": self.lane, "slot": self.key, "host": self.host or "",
                 "template": f"{spec.template}@{self.template_version or ''}",
-                "cohort": self.cohort or "base"}
+                "cohort": self.cohort or "base", **runtime.labels()}
 
 
 @dataclass(frozen=True)
@@ -858,6 +908,7 @@ def lane_aggregate(heartbeats: Iterable[Mapping]) -> tuple[dict[str, dict], list
 
 
 __all__ = [
+    "AGENT_KINDS",
     "BREAKERS",
     "COHORT_MIN_PRS",
     "DECREASE_ONLY",
@@ -873,6 +924,7 @@ __all__ = [
     "Lifetime",
     "Overrides",
     "Pool",
+    "Runtime",
     "Slot",
     "SpecError",
     "SwarmSpec",
