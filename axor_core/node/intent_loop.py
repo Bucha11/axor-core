@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import re
 import copy
 import dataclasses
 import traceback
@@ -87,6 +89,9 @@ if TYPE_CHECKING:
     from axor_core.contracts.reputation import ReputationEnricher
     from axor_core.degradation.engine import DegradationEngine
     from axor_core.contracts.provenance import ValueProvenance
+    from axor_core.contracts.assignment import Assignment
+    from axor_core.node.assignment import AssignmentBook
+    from axor_core.node.messaging import InMemoryMessageBus
 
 log = logging.getLogger("axor.intent_loop")
 
@@ -117,6 +122,33 @@ ToolResultCallback = Callable[[str, str, Any, bool], Awaitable[None]]
 # when the session declared a roster (see axor_core.contracts.roles).
 # Implemented in wrapper.py — intent_loop stays provider-agnostic.
 SpawnCallback = Callable[..., Awaitable[str]]
+
+_PATCH_FILE = re.compile(r"^\*\*\* (?:Add|Update|Delete|Move) (?:File|to): (.+)$", re.M)
+
+
+def _write_targets_of(args: dict) -> list[str]:
+    """Every path a write-family call names: its path argument, a move's
+    source and destination, a list (or newline-joined string) of paths, and
+    each file of an apply_patch body."""
+    out = [extract_path_arg(args)]
+    for key in ("notebook_path", "source", "destination", "new_path", "old_path", "target"):
+        if isinstance(args.get(key), str):
+            out.append(args[key])
+    for key in ("paths", "files"):
+        value = args.get(key)
+        if isinstance(value, str):
+            out += value.split("\n")
+        elif isinstance(value, (list, tuple)):
+            out += [p for p in value if isinstance(p, str)]
+    for key in ("input", "patch", "command", "content"):
+        if isinstance(args.get(key), str) and "*** " in args[key]:
+            out += [m.strip() for m in _PATCH_FILE.findall(args[key])]
+    return [p for p in out if p]
+
+
+# Tools whose path argument is a file they write (plan E2).
+_PATH_WRITE_TOOLS = frozenset({"write", "edit", "multiedit", "notebookedit", "apply_patch",
+                               "create_file", "str_replace", "delete", "move", "rename"})
 
 # How many children one batched spawn_child(children=[...]) may start at once.
 DEFAULT_MAX_PARALLEL_CHILDREN = 8
@@ -196,8 +228,17 @@ class IntentLoop:
         directives: "ControlDirectives | None" = None,
         child_roles: "dict | None" = None,
         max_parallel_children: int = DEFAULT_MAX_PARALLEL_CHILDREN,
+        assignments: "AssignmentBook | None" = None,
+        assignment: "Assignment | None" = None,
+        message_bus: "InMemoryMessageBus | None" = None,
     ) -> None:
         self._executor = capability_executor
+        # The parent's tasks (a spawn naming a task with a live attempt is
+        # refused), this node's own attempt (carried on the messages it sends),
+        # and the bus send_message goes out on. Spec v2 Ch.4 §4a, §2.
+        self._assignments = assignments
+        self._assignment = assignment
+        self._message_bus = message_bus
         # Operator-declared child roles (name → ChildRole). Empty = no roles: a
         # spawn naming one is denied as unknown.
         self._child_roles = dict(child_roles or {})
@@ -500,6 +541,23 @@ class IntentLoop:
                             )
                         continue
 
+                    if (
+                        tool_name == "send_message"
+                        and self._message_bus is not None
+                    ):
+                        sent, approved = self._dispatch_message(event.payload, envelope)
+                        if self._tool_result_callback is not None:
+                            await self._tool_result_callback(
+                                tool_use_id, tool_name, sent, approved
+                            )
+                        else:
+                            yield ExecutorEvent(
+                                kind=ExecutorEventKind.TEXT,
+                                payload={"tool_result": sent, "approved": approved},
+                                node_id=envelope.node_id,
+                            )
+                        continue
+
                     resolved = await self._resolve_tool_intent(event, envelope)
 
                     # Audit hook (observe-only): record the resolved tool call for the
@@ -645,9 +703,10 @@ class IntentLoop:
             )
 
         if decision.kind == PolicyDecisionKind.DENY:
-            self._record_denial(intent, decision.reason, envelope, "capability")
+            self._record_denial(intent, decision.reason, envelope, decision.category)
             denial_resp = _make_denial_response(decision.reason)
-            self._record_degradation_signal(intent, denial_resp)
+            if decision.category != "protected":
+                self._record_degradation_signal(intent, denial_resp)
             return ResolvedIntent(
                 intent=intent,
                 approved=False,
@@ -1204,6 +1263,25 @@ class IntentLoop:
                     ),
                 ), None
 
+        # Protected paths (plan E2): no grant, lease or escalation lifts them.
+        # Core sees a write tool's path argument; a shell command's writes are
+        # parsed by the host (axor-wrap's sidecar), which knows the commands.
+        denied_writes = getattr(envelope.policy, "denied_write_paths", ()) or ()
+        if denied_writes and tool_name.lower() in _PATH_WRITE_TOOLS:
+            from axor_core.security.paths import write_denied
+
+            # the workspace the policy confines the node to; else where it runs
+            root = (policy_paths[0] if policy_paths else "") or os.getcwd()
+            for target in _write_targets_of(tool_args):
+                hit = write_denied(target, denied_writes, root)
+                if hit is not None:
+                    return PolicyDecision(
+                        kind=PolicyDecisionKind.DENY,
+                        reason=(f"path {target!r} is protected ({hit!r}): the eval and "
+                                "the repository's machinery are out of a worker's reach"),
+                        category="protected",
+                    ), None
+
         # Lease/grant resolution (authoritative — validates TTL + max_uses + path).
         escalation_decision, pending = self._escalation.evaluate(
             tool_name, tool_args, scope=envelope.node_id
@@ -1285,9 +1363,26 @@ class IntentLoop:
 
         outcome: list[dict] = []
         runs: list[tuple[int, dict]] = []
+        batch_tasks: set[str] = set()
         for index, child_args in enumerate(children):
+            task_id = str(child_args.get("task_id") or "")
+            if task_id and task_id in batch_tasks:
+                # the earlier child in this batch is that task's live attempt
+                self._intent_sequence += 1
+                reason = (f"unfenced_predecessor: task {task_id!r} already has an "
+                          "attempt in this batch")
+                self._record_denial(
+                    Intent(kind=IntentKind.SPAWN_CHILD,
+                           payload={"tool": tool_name, "args": child_args},
+                           node_id=envelope.node_id, sequence=self._intent_sequence),
+                    reason, envelope, "capability")
+                outcome.append({"index": index, "role": child_args.get("role") or "",
+                                "status": "denied", "reason": reason})
+                continue
             reason = self._gate_spawn(
                 child_args, {"tool": tool_name, "args": child_args}, envelope)
+            if reason is None and task_id:
+                batch_tasks.add(task_id)
             entry: dict = {"index": index, "role": child_args.get("role") or ""}
             if reason is not None:
                 entry.update(status="denied", reason=reason)
@@ -1328,6 +1423,14 @@ class IntentLoop:
         if role_reason is not None:
             self._record_denial(spawn_intent, role_reason, envelope, "capability")
             return role_reason
+        # One live attempt per task (Ch.4 §4a): retrying a task whose previous
+        # attempt was neither fenced nor settled is refused.
+        task_id = args.get("task_id")
+        if task_id and self._assignments is not None:
+            attempt_reason = self._assignments.refusal(str(task_id))
+            if attempt_reason is not None:
+                self._record_denial(spawn_intent, attempt_reason, envelope, "capability")
+                return attempt_reason
         # Per-value carrier/taint gate — the capability check above only asks
         # "may this node spawn"; it does not inspect WHAT drives the spawn. A
         # tainted free-text task is prompt injection reaching an
@@ -1364,9 +1467,73 @@ class IntentLoop:
         task = args.get("task", "")
         context_hint = args.get("context_hint", "")
         role = args.get("role")
+        # only passed when given, like role: a host callback that predates them
+        # never sees them
+        extra = {}
         if role:
-            return await self._spawn_callback(tool_use_id, task, context_hint, role=role)
-        return await self._spawn_callback(tool_use_id, task, context_hint)
+            extra["role"] = role
+        if args.get("task_id"):
+            extra["task_id"] = str(args["task_id"])
+        return await self._spawn_callback(tool_use_id, task, context_hint, **extra)
+
+    def _dispatch_message(self, payload: dict, envelope: ExecutionEnvelope
+                          ) -> tuple[Any, bool]:
+        """Gate and send one ``send_message`` call: ``{to, value, edge?}``.
+
+        A message is an intent (Ch.4 §2): the degradation level and the call cap
+        apply as to a tool call, then the bus's own send gate (edge, labels).
+        The envelope's labels come from this node's ledger and carry this node's
+        attempt, if it is one.
+        """
+        from axor_core.node.messaging import MessageDenied, make_envelope
+
+        args = payload.get("args", {}) or {}
+        self._intent_sequence += 1
+        intent = Intent(kind=IntentKind.SEND_MESSAGE, payload=payload,
+                        node_id=envelope.node_id, sequence=self._intent_sequence)
+        from axor_core.kernel.messaging import EDGE_DELEGATION, EDGE_LATERAL
+
+        to, edge = args.get("to"), args.get("edge") or EDGE_LATERAL
+        reason = None
+        if not isinstance(to, str) or not to or "value" not in args:
+            reason = "send_message needs {to: <node id>, value: ...}"
+        elif edge not in (EDGE_DELEGATION, EDGE_LATERAL):
+            # A peer edge leaves the federation: it needs the outbound ladder and
+            # the egress gates a tool call gets, which this path does not run yet.
+            # Until it does, a model cannot pick one.
+            reason = (f"send_message edge must be 'lateral' or 'delegation' "
+                      f"(got {edge!r}); messages to peers are not sent from here")
+        if reason is not None:
+            self._record_denial(intent, reason, envelope, "capability")
+            return _denial_result("send_message", reason), False
+        if (
+            self._max_intents_per_session is not None
+            and self._intent_sequence > self._max_intents_per_session
+        ):
+            reason = f"session intent limit reached ({self._max_intents_per_session})"
+            self._record_denial(intent, reason, envelope, "budget")
+            return _denial_result("send_message", reason), False
+        if self._degradation_engine is not None:
+            reason = self._degradation_engine.tool_denial("send_message", envelope.policy)
+            if reason is not None:
+                self._record_denial(intent, reason, envelope, "degradation")
+                return _denial_result("send_message", reason), False
+        call_cap = self._call_cap()
+        if call_cap is not None and self._budget_spent_calls >= call_cap:
+            reason = (f"budget: call cap {call_cap} exhausted "
+                      f"({self._budget_spent_calls} spent)")
+            self._record_denial(intent, reason, envelope, "budget")
+            return _denial_result("send_message", reason), False
+        env = make_envelope(self._taint_engine, envelope.node_id, to, edge,
+                            args["value"], assignment=self._assignment)
+        try:
+            self._message_bus.send(env)
+        except MessageDenied as denied:
+            self._record_denial(intent, denied.decision.reason, envelope,
+                                denied.decision.category)
+            return _denial_result("send_message", denied.decision.reason), False
+        self._budget_spent_calls += 1
+        return {"sent": env.msg_id}, True
 
     def resolve_spawn_intent(
         self,

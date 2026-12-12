@@ -22,12 +22,20 @@ EDGE_PEER = "peer"
 EDGE_KINDS = frozenset({EDGE_DELEGATION, EDGE_LATERAL, EDGE_PEER})
 
 
+def root_covers(carried: CausalRoot, actual: CausalRoot) -> bool:
+    """Whether a carried root claims at least the labels the value actually has:
+    every source of ``actual`` is in ``carried``, and ``carried`` is sensitive
+    if ``actual`` is. Over-labelling covers; under-labelling does not."""
+    return actual.sources <= carried.sources and (carried.sensitive or not actual.sensitive)
+
+
 def evaluate_message_send(
     sender_level: DegradationLevel,
     root: CausalRoot,
     edge_kind: str,
     *,
     peer_declared: bool = False,
+    sender_root: CausalRoot | None = None,
 ) -> GateDecision | None:
     """Sender-side gate: the message is a sink. None = pass.
 
@@ -43,6 +51,11 @@ def evaluate_message_send(
     - Intra edges (delegation/lateral) carry labels intact; taint does NOT
       deny the send — it rides with the value and denies at the next sink
       that matters. That is carried-taint containment, not laundering.
+    - ``sender_root`` is what the sender's own ledger derives for the value.
+      An envelope whose carried ``root`` does not cover it is denied: a
+      hand-built or stale envelope must not carry a tainted or sensitive value
+      as clean. Denied rather than repaired, because a signed envelope's
+      signature covers its labels. Over-labelling passes.
     """
     if edge_kind not in EDGE_KINDS:
         return GateDecision(
@@ -55,6 +68,14 @@ def evaluate_message_send(
                 f"degradation: level {sender_level.name} admits no message sends"
             ),
             category="degradation",
+        )
+    if sender_root is not None and not root_covers(root, sender_root):
+        return GateDecision(
+            reason=(
+                "message: the envelope's labels do not cover the value's provenance "
+                "at the sender (under-labelled or stale envelope)"
+            ),
+            category="message_gate",
         )
     if edge_kind == EDGE_PEER and not peer_declared:
         return GateDecision(

@@ -205,3 +205,29 @@ def test_node_spawned_folds_as_structure_only() -> None:
     result = replay(events)
     s = result.steps[-1].state
     assert not s.tainted_refs and s.level is DegradationLevel.NORMAL
+
+
+def test_root_covers_is_label_inclusion() -> None:
+    from axor_core.contracts.taint import TaintSource
+    from axor_core.kernel.messaging import root_covers
+
+    web = CausalRoot.external_read(TaintSource.WEB)
+    secret = CausalRoot.external_read(TaintSource.FILE, sensitive=True)
+    both = CausalRoot.mint(web, secret)
+    assert root_covers(both, web) and root_covers(both, secret)  # over-labelling covers
+    assert root_covers(CausalRoot.constant(), CausalRoot.constant())
+    assert not root_covers(CausalRoot.constant(), web)            # a source dropped
+    assert not root_covers(web, secret)                           # sensitivity dropped
+    stripped = CausalRoot(sources=secret.sources, sensitive=False)
+    assert not root_covers(stripped, secret)
+
+
+def test_under_labelled_send_is_denied_by_the_kernel() -> None:
+    from axor_core.contracts.taint import TaintSource
+
+    web = CausalRoot.external_read(TaintSource.WEB)
+    deny = evaluate_message_send(DegradationLevel.NORMAL, CausalRoot.constant(), "lateral",
+                                 sender_root=web)
+    assert deny is not None and deny.category == "message_gate"
+    assert evaluate_message_send(DegradationLevel.NORMAL, web, "lateral",
+                                 sender_root=web) is None

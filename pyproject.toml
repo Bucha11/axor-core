@@ -40,6 +40,8 @@ dev = [
     "pytest-cov>=5.0",
     "hypothesis>=6.100",
     "import-linter>=2.0",
+    # tests exercise GovernanceConfig.from_yaml (the config extra)
+    "PyYAML>=6.0",
 ]
 mutation = [
     "mutmut>=2.4",

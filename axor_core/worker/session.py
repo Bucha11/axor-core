@@ -10,6 +10,7 @@ if TYPE_CHECKING:
     from axor_core.contracts.agent import AgentDefinition
     from axor_core.contracts.memory import MemoryProvider
     from axor_core.contracts.session import SessionSink
+    from axor_core.node.messaging import InMemoryMessageBus
     from axor_core.node.intent_loop import EscalationCallback
     from axor_core.contracts.directives import ControlDirectives
 from axor_core.contracts.cancel import make_token, CancelReason
@@ -173,7 +174,14 @@ class GovernedSession:
         records: "dict | None" = None,
         child_roles: "list | dict | None" = None,
         max_parallel_children: int | None = None,
+        message_bus: "InMemoryMessageBus | None" = None,
     ) -> None:
+        # The root node's tasks and their attempts (spec v2 Ch.4 §4a): kept
+        # across turns, so a retry in a later turn still sees the earlier attempt.
+        from axor_core.node.assignment import AssignmentBook
+
+        self._assignments = AssignmentBook()
+        self._message_bus = message_bus
         # Child roles (axor_core.contracts.roles): the agents/models a spawn may
         # name. Normalised once here so a duplicate name fails at construction.
         from axor_core.contracts.roles import role_roster
@@ -858,6 +866,12 @@ class GovernedSession:
         session; the authority is the one the plane verified."""
         self._context_manager.excise_sources(tuple(sources), authority)
 
+    def fence(self, task_id: str, reason: str = "cancel") -> bool:
+        """End the live attempt at ``task_id`` of a child this session's root
+        spawned (spec v2 Ch.4 §4a). Its token is cancelled, and anything it
+        returns later is an orphan. False if the task has no live attempt."""
+        return self._assignments.fence(task_id, reason)
+
     def cancel(self, detail: str = "") -> None:
         """
         Cancel the current active execution.
@@ -1049,6 +1063,8 @@ class GovernedSession:
             per_node_degradation=self._per_node_degradation,
             child_roles=self._child_roles,
             max_parallel_children=self._max_parallel_children,
+            assignments=self._assignments,
+            message_bus=self._message_bus,
         )
 
     async def _handle_command(self, raw: str) -> ExecutionResult:

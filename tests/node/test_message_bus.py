@@ -252,3 +252,58 @@ def test_peer_inbound_forged_assertion_falls_to_l0_evidenced() -> None:
     received = [e for e in events if e.kind is EventKind.MESSAGE_RECEIVED][-1]
     assert any("assertion_forged_fell_to_l0" in e
                for e in received.payload["ladder_evidence"])
+
+
+# ── G3: envelope labels come from the sender's ledger ─────────────────────────
+
+
+def _hand_built(engines, value, root: CausalRoot):
+    from axor_core.node.messaging import MessageEnvelope
+
+    return MessageEnvelope(msg_id="msg_hand", from_node="a", to_node="b",
+                           edge_kind="lateral", value=value, root=root,
+                           value_ref="v_hand")
+
+
+def test_hand_built_clean_envelope_for_a_tainted_value_is_denied() -> None:
+    bus, eng, events = _bus_with("a", "b")
+    value = "text fetched from the web"
+    eng["a"].register_value(value, CausalRoot.cross_process_in())
+    with pytest.raises(MessageDenied):
+        bus.send(_hand_built(eng, value, CausalRoot.constant()))
+    assert not eng["b"].derive_value(value).is_tainted  # never delivered
+    sent = [e for e in events if e.kind is EventKind.MESSAGE_SENT]
+    assert sent and sent[-1].verdict is Verdict.DENY and sent[-1].gate == "message_gate"
+
+
+def test_stripped_sensitive_flag_is_denied() -> None:
+    from axor_core.contracts.taint import TaintSource
+
+    bus, eng, _ = _bus_with("a", "b")
+    value = "AWS_SECRET=AKIA12345EXAMPLE"
+    eng["a"].register_value(value, CausalRoot.external_read(TaintSource.FILE, sensitive=True))
+    stripped = CausalRoot(sources=frozenset({TaintSource.FILE}), sensitive=False)
+    with pytest.raises(MessageDenied):
+        bus.send(_hand_built(eng, value, stripped))
+
+
+def test_stale_envelope_is_denied() -> None:
+    """Built while the value was clean; the value was tainted before the send."""
+    bus, eng, _ = _bus_with("a", "b")
+    value = "summary that later turns out to come from a web page"
+    env = make_envelope(eng["a"], "a", "b", "lateral", value)
+    assert not env.root.is_tainted
+    eng["a"].register_value(value, CausalRoot.cross_process_in())
+    with pytest.raises(MessageDenied):
+        bus.send(env)
+
+
+def test_over_labelled_envelope_passes() -> None:
+    from axor_core.contracts.taint import TaintSource
+
+    bus, eng, events = _bus_with("a", "b")
+    value = "a plain constant"
+    over = CausalRoot.external_read(TaintSource.FILE, sensitive=True)
+    bus.send(_hand_built(eng, value, over))
+    assert eng["b"].derive_value(value).sensitive
+    assert any(e.kind is EventKind.MESSAGE_RECEIVED for e in events)

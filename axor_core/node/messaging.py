@@ -19,6 +19,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 
+from axor_core.contracts.assignment import Assignment
 from axor_core.contracts.degradation import DegradationLevel
 from axor_core.federation.ladder import (
     InboundVerdict,
@@ -28,6 +29,7 @@ from axor_core.federation.ladder import (
 )
 from axor_core.federation.signing import Signer, Verifier
 from axor_core.kernel.events import Event, EventKind, Verdict
+from axor_core.node.assignment import AssignmentBook
 from axor_core.kernel.messaging import (
     EDGE_KINDS,
     EDGE_PEER,
@@ -72,6 +74,9 @@ class MessageEnvelope:
     value_ref: str = ""
     signature: bytes = b""
     algorithm: str = ""
+    # which attempt of which task the sender is (Ch.4 §4a); None for a node
+    # that is no task's attempt (a root, a size-1 node)
+    assignment: Assignment | None = None
 
     def signed_payload(self) -> bytes:
         """Canonical byte string the federation signature covers. Binds
@@ -79,10 +84,16 @@ class MessageEnvelope:
         from its value or have its labels stripped without breaking the sig."""
         src = ",".join(sorted(s.value for s in self.root.sources))
         vh = content_fingerprint(self.value)
-        return (
+        base = (
             f"{self.msg_id}\x1f{self.from_node}\x1f{self.to_node}"
             f"\x1f{self.edge_kind}\x1f{vh}\x1f{src}\x1f{int(self.root.sensitive)}"
-        ).encode()
+        )
+        # Appended only when set: an envelope with no assignment signs exactly
+        # the bytes it always did, so earlier signatures still verify.
+        if self.assignment is not None:
+            a = self.assignment
+            base += f"\x1f{a.parent_id}\x1f{a.task_id}\x1f{a.attempt}\x1f{a.epoch}"
+        return base.encode()
 
 
 def make_envelope(
@@ -94,6 +105,7 @@ def make_envelope(
     *,
     value_ref: str | None = None,
     signer: Signer | None = None,
+    assignment: Assignment | None = None,
 ) -> MessageEnvelope:
     """Build an envelope for ``value``, deriving its labels from the sender's
     own per-value ledger (the value's ACTUAL provenance — clean stays clean,
@@ -106,6 +118,7 @@ def make_envelope(
         value=value,
         root=sender.derive_value(value),
         value_ref=value_ref or f"v_{content_fingerprint(value)[:12]}",
+        assignment=assignment,
     )
     if signer is not None:
         env = replace(
@@ -155,14 +168,21 @@ class InMemoryMessageBus:
         self._nodes: dict[str, tuple[TaintEngine, Callable[[], DegradationLevel]]] = {}
         self._inboxes: dict[str, list[MessageEnvelope]] = {}
         self._seq: dict[str, int] = {}
+        self._assignments: dict[str, AssignmentBook] = {}
 
     def register(
         self,
         node_id: str,
         taint: TaintEngine,
         level_of: Callable[[], DegradationLevel] | None = None,
+        *,
+        assignments: AssignmentBook | None = None,
     ) -> None:
         self._nodes[node_id] = (taint, level_of or (lambda: DegradationLevel.NORMAL))
+        # the node's tasks as a parent: a message from an attempt it fenced is
+        # refused on arrival (Ch.4 §4a)
+        if assignments is not None:
+            self._assignments[node_id] = assignments
         self._inboxes.setdefault(node_id, [])
 
     def _next_seq(self, node_id: str) -> int:
@@ -187,6 +207,8 @@ class InMemoryMessageBus:
             "value_ref": env.value_ref,
             "carried": {"root": _root_payload(env.root)},
         }
+        if env.assignment is not None:
+            payload["assignment"] = env.assignment.as_dict()
         if reason:
             payload["reason"] = reason
         return Event(
@@ -207,7 +229,19 @@ class InMemoryMessageBus:
             # Still traced: an attempted send over an undeclared edge is an
             # event, not a silent no-op.
             pass
-        _, level_of = self._nodes[env.from_node]
+        for end, node in (("sender", env.from_node), ("recipient", env.to_node)):
+            if node not in self._nodes:
+                # an unknown node is refused, never a crash: the recipient name
+                # may come from a model
+                decision = GateDecision(
+                    reason=f"message: unknown {end} {node!r} (not on this bus)",
+                    category="message_gate",
+                )
+                self._emit(self._event(env.from_node, EventKind.MESSAGE_SENT, env,
+                                       Verdict.DENY, peer_field="to",
+                                       gate=decision.category, reason=decision.reason))
+                raise MessageDenied(decision)
+        sender_taint, level_of = self._nodes[env.from_node]
         # A peer edge is "declared" when its FOREIGN end is declared in our
         # config — outbound that is the destination, inbound the origin.
         deny = evaluate_message_send(
@@ -216,6 +250,10 @@ class InMemoryMessageBus:
                 self._peer_declared(env.to_node)
                 or self._peer_declared(env.from_node)
             ),
+            # the labels come from the sender's ledger, not from whoever built
+            # the envelope (make_envelope derives the same; a hand-built or
+            # stale one must not under-label)
+            sender_root=sender_taint.derive_value(env.value),
         )
         if deny is not None:
             self._emit(
@@ -246,6 +284,21 @@ class InMemoryMessageBus:
                 raise MessageRejected(
                     f"forged or tampered envelope from {env.from_node!r}"
                 )
+        book = self._assignments.get(env.to_node)
+        if (
+            env.assignment is not None and book is not None
+            # task ids belong to the parent that assigned them: only that parent
+            # judges whether the attempt was fenced
+            and env.assignment.parent_id == env.to_node
+            and book.is_fenced(env.assignment)
+        ):
+            # a fenced attempt's message: refused on arrival, never folded
+            reason = (f"message: attempt {env.assignment.attempt} of task "
+                      f"{env.assignment.task_id!r} was fenced (fenced_attempt)")
+            self._emit(self._event(env.to_node, EventKind.MESSAGE_RECEIVED, env,
+                                   Verdict.DENY, peer_field="from",
+                                   gate="message_gate", reason=reason))
+            raise MessageDenied(GateDecision(reason=reason, category="message_gate"))
         taint, _ = self._nodes[env.to_node]
         evidence: tuple[str, ...] = ()
         if env.edge_kind == EDGE_PEER:

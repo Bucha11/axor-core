@@ -108,6 +108,9 @@ GATE_OF_CATEGORY: dict[str, str] = {
     # an unclassified tool is refused by the capability gate: it has no declared
     # role, so no capability to act under.
     "unclassified_tool": "capability",
+    # a write to a protected path (plan E2): the capability gate, but a standing
+    # fact of the policy, so it is no degradation pressure
+    "protected": "capability",
 }
 
 DENIAL_CATEGORIES: frozenset[str] = frozenset(GATE_OF_CATEGORY)

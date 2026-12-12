@@ -188,6 +188,11 @@ class ExecutionPolicy:
     # every path-bearing tool call must resolve to within one of these roots.
     allowed_paths: tuple[str, ...] = field(default_factory=tuple)
 
+    # paths no call may write (plan E2): the eval a child is judged by, the
+    # repository's machinery. Only grows down the tree. Same entry rules as
+    # axor_core.security.paths.write_denied.
+    denied_write_paths: tuple[str, ...] = field(default_factory=tuple)
+
     # export
     export_mode: ExportMode = ExportMode.SUMMARY
 
@@ -226,3 +231,6 @@ class PolicyDecision:
     kind: PolicyDecisionKind
     reason: str
     transformed_payload: dict | None = None  # populated when kind=TRANSFORM
+    # what kind of refusal a DENY is: "protected" (plan E2) is a standing
+    # fact of the policy, not pressure — it does not count toward degradation
+    category: str = "capability"

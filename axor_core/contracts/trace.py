@@ -31,6 +31,13 @@ class TraceEventKind(str, Enum):
     # Crash/disappearance: the child never returned; absence is a fact at the
     # parent (spec v2 Ch.4 section 4), never a clean return.
     CHILD_STALE = "child_stale"
+    # Attempts (spec v2 Ch.4 §4a): the parent ended an attempt; a result came
+    # back from an attempt that had already been ended.
+    ASSIGNMENT_FENCED = "assignment_fenced"
+    ORPHAN_RESULT = "orphan_result"
+    # Acceptance (plan G2): the parent's own check of a child's result.
+    CHILD_ACCEPTED = "child_accepted"
+    CHILD_REJECTED = "child_rejected"
 
     # context
     CONTEXT_COMPRESSED = "context_compressed"
@@ -133,6 +140,49 @@ class ChildSpawnedEvent(TraceEvent):
     # it runs on ("codex/luna") — empty for a plain spawn on the default executor
     role: str = ""
     executor_label: str = ""
+    # which try of which task this child is (spec v2 Ch.4 §4a)
+    task_id: str = ""
+    attempt: int = 0
+    epoch: int = 0
+    # the acceptance check the role declared, pinned at spawn (plan G2)
+    eval_ref: str = ""
+
+
+@dataclass(frozen=True)
+class ChildAcceptanceEvent(TraceEvent):
+    """CHILD_ACCEPTED or CHILD_REJECTED: which check (``eval_ref``) judged
+    which artifact (``artifact_digest``) of which attempt, and a digest of what
+    the check itself observed."""
+
+    child_node_id: str = ""
+    task_id: str = ""
+    attempt: int = 0
+    eval_ref: str = ""
+    artifact_digest: str = ""
+    observed_output_digest: str = ""
+    reason: str = ""
+    on_reject: str = ""
+
+
+@dataclass(frozen=True)
+class AssignmentFencedEvent(TraceEvent):
+    """The parent ended an attempt (cancel, timeout, lease expiry, stop, or a
+    child that died). Raises the task's epoch."""
+
+    task_id: str = ""
+    attempt: int = 0
+    epoch: int = 0
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class OrphanResultEvent(TraceEvent):
+    """A result from an attempt the parent had already fenced. It never
+    settles the task, and its content is registered untrusted."""
+
+    task_id: str = ""
+    attempt: int = 0
+    child_node_id: str = ""
 
 
 @dataclass(frozen=True)
