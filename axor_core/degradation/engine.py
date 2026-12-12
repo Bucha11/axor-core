@@ -36,6 +36,13 @@ _WRITE_BASH_EXPORT_TOOLS = frozenset({
 
 # Tools always permitted at LOCKED level.
 _LOCKED_ALLOWED_TOOLS = frozenset({"read", "escalate", "escalate_policy"})
+# what an operator's RESTRICTED floor refuses from every source: shell and
+# writes, by every name an adapter gives them, and MCP tools (plan G7)
+_FLOOR_RESTRICTED_TOOLS = frozenset({
+    "bash", "shell", "execute", "run", "exec_command", "local_shell", "unified_exec",
+    "run_shell_command", "write", "edit", "multiedit", "write_file", "notebookedit",
+    "notebook_edit", "apply_patch", "mcp_tool",
+})
 
 # Authority types permitted to lower degradation level. Anything outside this
 # set (notably "worker") is rejected.
@@ -396,6 +403,7 @@ class DegradationEngine:
         tool: str,
         base_policy: ExecutionPolicy,
         source_id: str | None = None,
+        floor: DegradationLevel | None = None,
     ) -> str | None:
         """Does the current level forbid this tool by name? Reason, or None.
 
@@ -410,10 +418,22 @@ class DegradationEngine:
         Independent of any escalation grant: a grant extends what POLICY allows,
         and this is not a policy question. A degradation level is the session's
         own tightening and an authority granted before it does not reopen it.
+
+        ``floor`` is an operator's level floor (plan G7): the session runs at
+        the higher of it and its own level, in observe mode too. A floor at
+        RESTRICTED narrows every source, not only a quarantined one.
         """
         effective = self.apply_to_policy(base_policy, source_id)
-        level = self._state.level
+        level = max(self._state.level, floor) if floor is not None else self._state.level
         name = tool.lower()
+        if floor is not None and floor >= DegradationLevel.RESTRICTED \
+                and level == DegradationLevel.RESTRICTED:
+            if name in _FLOOR_RESTRICTED_TOOLS or name.startswith("mcp__"):
+                return (
+                    f"degradation enforcement: the operator holds this node at "
+                    f"{level.name} — tool '{tool}' is restricted"
+                )
+            return None
         if level >= DegradationLevel.LOCKED:
             if name not in _LOCKED_ALLOWED_TOOLS:
                 return (

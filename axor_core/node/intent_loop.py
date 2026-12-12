@@ -859,7 +859,8 @@ class IntentLoop:
         # ── allow gate (pure) — capability already checked above; here the
         # degradation-narrowed policy gate. Degradation is driven only by
         # structural facts; no probabilistic detector feeds it (ML/judge removed).
-        if self._degradation_engine is not None and normalized is not None:
+        if (self._degradation_engine is not None or self._level_floor() is not None) \
+                and normalized is not None:
             # Per-value: hand the driving value's causal_root to the check
             # path so a value-keyed quarantine ("value:<src>") is matched here, not
             # only on the record_signal path. Without it derive_source_id falls back
@@ -1513,8 +1514,15 @@ class IntentLoop:
             reason = f"session intent limit reached ({self._max_intents_per_session})"
             self._record_denial(intent, reason, envelope, "budget")
             return _denial_result("send_message", reason), False
-        if self._degradation_engine is not None:
-            reason = self._degradation_engine.tool_denial("send_message", envelope.policy)
+        floor = self._level_floor()
+        if self._degradation_engine is not None or floor is not None:
+            if self._degradation_engine is not None:
+                reason = self._degradation_engine.tool_denial("send_message", envelope.policy,
+                                                              floor=floor)
+            else:
+                reason = (f"degradation enforcement: the operator holds this node at "
+                          f"{floor.name} — send_message is not permitted"
+                          if floor >= DegradationLevel.LOCKED else None)
             if reason is not None:
                 self._record_denial(intent, reason, envelope, "degradation")
                 return _denial_result("send_message", reason), False
@@ -1832,7 +1840,7 @@ class IntentLoop:
             else None
         )
 
-        if self._degradation_engine is not None:
+        if self._degradation_engine is not None or self._level_floor() is not None:
             denial = self._check_degradation_denial(
                 tool_name, normalized, envelope, driving_root=driving_root
             )
@@ -1954,15 +1962,39 @@ class IntentLoop:
         Return a denial reason string if degradation state forbids this tool call, else None.
         Called before the main cascade — enforces apply_to_policy narrowing.
         """
+        floor = self._level_floor()
         if self._degradation_engine is None:
+            if floor is not None and floor >= DegradationLevel.RESTRICTED \
+                    and tool_name.lower() not in ("read", "escalate", "escalate_policy"):
+                # no engine to hold the level: fail closed to read and escalate
+                return (f"degradation enforcement: the operator holds this node at "
+                        f"{floor.name} — tool '{tool_name}' is not permitted")
             return None
+        if floor is not None:
+            # raise the session itself, so the trace shows the operator's floor —
+            # no higher than RESTRICTED: LOCKED would arm the TTL that turns a
+            # "hold read-only" into a terminated session. Above it the floor
+            # binds through tool_denial(floor=) alone.
+            self._degradation_engine.tighten(
+                min(floor, DegradationLevel.RESTRICTED), reason="operator level floor",
+                trigger_intent="operator")
         source_id = self._degradation_engine.derive_source_id(normalized, driving_root)
         # The level's rules live with the state they read (DegradationEngine), so
         # this path and the authority probe cannot disagree about what a level
         # permits.
         return self._degradation_engine.tool_denial(
-            tool_name, envelope.policy, source_id
+            tool_name, envelope.policy, source_id, floor=floor
         )
+
+    def _level_floor(self) -> "DegradationLevel | None":
+        """The operator's level floor, read at every check (plan G7)."""
+        read = getattr(self._directives, "level_floor", None)
+        if read is None:
+            return None
+        value = read()
+        if value is None:
+            return None
+        return DegradationLevel(max(0, min(int(value), int(DegradationLevel.TERMINAL))))
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────────

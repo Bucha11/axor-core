@@ -54,6 +54,8 @@ class DesiredState:
     stopped: bool = False
     paused: bool = False
     budget_cap_calls: int | None = None
+    # raise-only at the adapter, like the cap is decrease-only (plan G7)
+    level_floor: int | None = None
     pending_injection: Injection | None = None
     pending_excision: Excision | None = None
 
