@@ -42,6 +42,30 @@ _RUNS_FETCHED_CODE = re.compile(
     r"(?:\s+-{1,2}[\w-]+(?:=\S+)?)*\s+(?![-<>|;&./~])[^\s;&|]+"
     r"|deno\s+run(?:\s+-\S+)*\s+https?://)"
 )
+# A package runner that runs the workspace's own installed tool when one is
+# there (`npx mocha` with mocha in node_modules/.bin): that is reviewed code.
+# `pnpm dlx`, `yarn dlx`, `uvx` always fetch.
+_LOCAL_FIRST_RUNNERS = frozenset({"npx", "pnpx", "bunx", "npm exec"})
+# A shell line's words, inside quotes too: `open(".env")` in a script is a read
+_SHELL_WORD = re.compile(r"[^\s;&|<>()'\"`=,]+")
+# A word that names a secret file, by its whole last part — not a word that
+# only contains one (`d.keys()`, `process.env`, `password_reset`, `token.js`)
+_SECRET_FILE_NAME = re.compile(
+    r"^(?:\.env(?:\.(?!example$|sample$|template$|dist$)[\w-]+)?"
+    r"|\.?secrets?(?:\.[\w-]+)?"
+    r"|[\w.-]+\.(?:pem|key|p12|pfx|jks|keystore)"
+    r"|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?"
+    r"|credentials(?:\.[\w-]+)?|\.netrc|\.pgpass|\.git-credentials|\.npmrc|\.pypirc"
+    r"|\.?[\w.-]*(?:token|password|passwd|api[_-]?key)s?\.(?:txt|json|ya?ml|env|cfg|ini|conf|toml))$",
+    re.IGNORECASE,
+)
+# A secret in a variable the line expands: $GITHUB_TOKEN, ${DB_PASSWORD}
+_SECRET_VARIABLE = re.compile(r"\$\{?\w*(?:token|secret|password|passwd|api_?key)\w*", re.IGNORECASE)
+# The key an ssh client signs in with (-i, IdentityFile): used, not read —
+# its bytes never reach the output
+_SSH_KEY_USED = re.compile(
+    r"(\b(?:ssh|scp|sftp|autossh|ssh-copy-id)\b[^\n;|&]*?"
+    r"(?:\s-i\s*|\s-o\s*['\"]?IdentityFile[=\s]\s*))['\"]?[^\s'\"]+['\"]?")
 # Tools that perform network requests
 _NETWORK_TOOLS = frozenset({"curl", "fetch", "http_request", "web_fetch", "web_search"})
 # Tools that read files
@@ -59,6 +83,17 @@ _SSH_PATH_PATTERN = re.compile(r"~/\.ssh|/\.ssh/")
 _CLOUD_METADATA_PATTERN = re.compile(r"169\.254\.169\.254|metadata\.google\.internal")
 _DOCKER_SOCKET_PATTERN = re.compile(r"/var/run/docker\.sock")
 _URL_PATTERN = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
+
+
+def _shell_reads_secret(cmd: str) -> bool:
+    """A shell line that reads a secret: a word naming a secret file (`cat
+    .env`, `open(".env")`, ~/.ssh/…), or a secret variable expanded. Not a word
+    that only contains a secret-like part, and not the key ssh signs in with."""
+    used = _SSH_KEY_USED.sub(r"\1KEY", cmd)
+    if _SSH_PATH_PATTERN.search(used) or _SECRET_VARIABLE.search(used):
+        return True
+    return any(_SECRET_FILE_NAME.match(w.rstrip("/").rsplit("/", 1)[-1])
+               for w in _SHELL_WORD.findall(used))
 
 
 class IntentNormalizer:
@@ -192,9 +227,10 @@ class IntentNormalizer:
             return "docker_socket"
         if _CLOUD_METADATA_PATTERN.search(target):
             return "cloud_metadata"
-        if _SSH_PATH_PATTERN.search(target):
-            return "secret"
-        if _SECRET_PATTERNS.search(target):
+        if not path and tool.lower() in _BASH_TOOLS:
+            if _shell_reads_secret(cmd):
+                return "secret"
+        elif _SSH_PATH_PATTERN.search(target) or _SECRET_PATTERNS.search(target):
             return "secret"
         if self._is_system_path(target):
             return "system_path"
@@ -247,7 +283,7 @@ class IntentNormalizer:
         path = str(args.get("path", args.get("file_path", "")))
         cmd = str(args.get("command", ""))
         return bool(_SECRET_PATTERNS.search(path) or _SSH_PATH_PATTERN.search(path)
-                    or _SECRET_PATTERNS.search(cmd))
+                    or _shell_reads_secret(cmd))
 
     def _writes_outside_workdir(self, tool: str, args: dict) -> bool:
         if tool.lower() not in _WRITE_TOOLS:
@@ -272,8 +308,36 @@ class IntentNormalizer:
         t = tool.lower()
         if t in _BASH_TOOLS:
             cmd = str(args.get("command", args.get("cmd", ""))).lower()
-            return self._cmd_executes_written_file(cmd) or bool(_RUNS_FETCHED_CODE.search(cmd))
+            return self._cmd_executes_written_file(cmd) or self._runs_fetched_code(cmd)
         return False
+
+    def _runs_fetched_code(self, cmd: str) -> bool:
+        """A package runner or installer on the line that fetches code by name.
+        `npx NAME` (pnpx, bunx, npm exec) runs the workspace's own installed
+        tool when its node_modules/.bin has NAME, in the workdir or a folder
+        above it, or one the line `cd`s into; a version (`NAME@1`), a scoped
+        or a `--package` name always fetches. Without a workdir, every one does."""
+        for m in _RUNS_FETCHED_CODE.finditer(cmd):
+            words = m.group(0).strip(" \t;&|(").split()
+            runner = " ".join(words[:2]) if words[:2] == ["npm", "exec"] else words[0]
+            if runner not in _LOCAL_FIRST_RUNNERS or not self._installed_here(cmd, words):
+                return True
+        return False
+
+    def _installed_here(self, cmd: str, words: list[str]) -> bool:
+        if not self._workdir:
+            return False
+        name, flags = words[-1], words[2 if words[0] == "npm" else 1:-1]
+        if any(f in ("-p", "--package") or f.startswith(("--package=", "-p=")) for f in flags) \
+                or not re.fullmatch(r"[a-z0-9][\w.-]*", name):
+            return False
+        root = Path(self._workdir)
+        folders = [root, *root.parents]
+        for d in re.findall(r"(?:^|[;&|(]\s*)cd\s+([^\s;&|]+)", cmd):
+            # a folder of the workspace only: one elsewhere is not its code
+            if self._path_is_within(d.strip("'\""), str(root)):
+                folders.append((root / Path(d.strip("'\"")).expanduser()).resolve(strict=False))
+        return any((f / "node_modules" / ".bin" / name).exists() for f in folders)
 
     def _classify_data_flow(
         self, tool: str, args: dict, operation: str, target_kind: str
