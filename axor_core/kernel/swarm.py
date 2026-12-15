@@ -1,0 +1,297 @@
+"""A swarm's signed spec and the commands that narrow it (plans M1, M4, M5).
+
+**M1, the spec.** One operator-signed document (kind ``spec``, plan O1) gives:
+- lanes, each with replicas per variant and a focus;
+- the versioned agent template;
+- the placement pools;
+- the budgets (total, per hour);
+- the flow limits (open PRs per lane and per agent);
+- the agent lifetime, the route mode and the probe sampling rate.
+
+A new spec version is configuration, so it may widen.
+
+**M5, the commands.** A command narrows the spec in force, and nothing else does.
+The commands are O3's closed set (``org.NARROWING_ACTIONS``).
+- ``replicas``, ``open_prs``, ``open_prs_per_agent`` and ``usd_per_hour`` only
+  decrease.
+- Resume and lift are not commands here, because they widen.
+- A command is bound to the spec version it was signed against. A newer version
+  starts from its own word: it was signed by an operator, who is above any
+  command's signer.
+
+**M4, selectors.** A selector matches the labels the controller wrote into an
+agent's spawn event, never what the agent says about itself.
+
+This module only computes. Signatures are checked by ``org.chain_valid``
+before anything here is called.
+"""
+from __future__ import annotations
+
+import dataclasses
+import math
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+
+from axor_core.kernel.org import NARROWING_ACTIONS, Refusal
+
+ROUTE_MODES = frozenset({"merge_gate", "train"})
+# what a selector may name: the labels written at spawn (M4)
+SELECTOR_KEYS = frozenset({"lane", "cohort", "template", "host", "slot", "variant"})
+_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_SPEC_KEYS = frozenset({"swarm", "lanes", "template", "pools", "budgets", "flow",
+                        "lifetime", "route_mode", "probe_rate"})
+_LANE_KEYS = frozenset({"replicas", "focus", "open_prs", "open_prs_per_agent"})
+MAX_LANES = 256
+MAX_REPLICAS = 10_000
+
+
+@dataclass(frozen=True)
+class Lane:
+    name: str
+    replicas: Mapping[str, int]          # variant -> slots
+    focus: str = ""
+    open_prs: int = 0                    # 0: none open at once
+    open_prs_per_agent: int = 1
+
+
+@dataclass(frozen=True)
+class SwarmSpec:
+    swarm: str
+    seq: int                             # the spec version (the statement's seq)
+    lanes: Mapping[str, Lane]
+    template: Mapping[str, str]          # {"id", "version"}
+    pools: tuple[str, ...]
+    usd_total: float
+    usd_per_hour: float
+    lifetime: Mapping[str, int]          # turns, hours, tokens
+    route_mode: str = "merge_gate"
+    probe_rate: float = 0.0
+
+
+@dataclass
+class LaneState:
+    """A lane as the commands since its spec version left it."""
+    replicas: dict[str, int]
+    open_prs: int
+    open_prs_per_agent: int
+    paused: bool = False
+    draining: bool = False
+    stopped: bool = False
+    quarantined: bool = False
+
+
+@dataclass
+class Effective:
+    """What is in force: a spec version, narrowed by the commands signed
+    against it."""
+    spec: SwarmSpec
+    lanes: dict[str, LaneState]
+    usd_per_hour: float
+    merge_halted: bool = False
+    # narrowing by finer selectors (a cohort, a host, a slot): each agent
+    # matches them against its own spawn labels
+    held: list[tuple[str, dict[str, str]]] = field(default_factory=list)
+    # (selector, signed at): recycles the attempts started before it, once
+    recycle: list[tuple[dict[str, str], int]] = field(default_factory=list)
+    applied: list[str] = field(default_factory=list)   # command doc ids, in order
+
+
+def _int(value: object, name: str, top: int) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= top:
+        raise ValueError(f"{name} is a whole number from 0 to {top}")
+    return value
+
+
+def _num(value: object, name: str) -> float:
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or \
+            not math.isfinite(value) or value < 0:
+        raise ValueError(f"{name} is a number, 0 or more")
+    return float(value)
+
+
+def parse_spec(body: Mapping, seq: int) -> SwarmSpec | Refusal:
+    """A signed spec's body as a :class:`SwarmSpec`. Unknown keys, ill-typed
+    values or names are refused, never guessed."""
+    try:
+        if not isinstance(body, Mapping):
+            raise TypeError("a spec is a map")
+        unknown = set(body) - _SPEC_KEYS
+        if unknown:
+            raise ValueError(f"unknown keys {sorted(unknown)}")
+        swarm = str(body.get("swarm", ""))
+        if not _NAME.match(swarm):
+            raise ValueError("swarm is a name")
+        raw_lanes = body.get("lanes")
+        if not isinstance(raw_lanes, Mapping) or not 0 < len(raw_lanes) <= MAX_LANES:
+            raise ValueError(f"lanes is a map of 1 to {MAX_LANES} lanes")
+        lanes = {}
+        for name, raw in raw_lanes.items():
+            if not _NAME.match(str(name)) or not isinstance(raw, Mapping):
+                raise ValueError(f"lane {str(name)[:40]!r} is a name with a map")
+            if set(raw) - _LANE_KEYS:
+                raise ValueError(f"lane {name}: unknown keys {sorted(set(raw) - _LANE_KEYS)}")
+            replicas = raw.get("replicas")
+            if isinstance(replicas, int):
+                replicas = {"default": replicas}
+            if not isinstance(replicas, Mapping) or not replicas:
+                raise ValueError(f"lane {name}: replicas is a number or a map per variant")
+            reps = {}
+            for variant, n in replicas.items():
+                if not _NAME.match(str(variant)):
+                    raise ValueError(f"lane {name}: variant {str(variant)[:40]!r} is a name")
+                reps[str(variant)] = _int(n, f"lane {name} replicas", MAX_REPLICAS)
+            lanes[str(name)] = Lane(
+                name=str(name), replicas=reps, focus=str(raw.get("focus", ""))[:2000],
+                open_prs=_int(raw.get("open_prs", 0), f"lane {name} open_prs", MAX_REPLICAS),
+                open_prs_per_agent=_int(raw.get("open_prs_per_agent", 1),
+                                        f"lane {name} open_prs_per_agent", 100))
+        template = body.get("template")
+        if not isinstance(template, Mapping) or not _NAME.match(str(template.get("id", ""))) \
+                or not str(template.get("version", "")):
+            raise ValueError("template is {id, version}")
+        pools = body.get("pools")
+        if not isinstance(pools, list) or not pools or \
+                not all(isinstance(p, str) and _NAME.match(p) for p in pools):
+            raise ValueError("pools is a list of pool names")
+        budgets = body.get("budgets") or {}
+        if not isinstance(budgets, Mapping) or set(budgets) - {"usd_total", "usd_per_hour"}:
+            raise ValueError("budgets is {usd_total, usd_per_hour}")
+        lifetime = body.get("lifetime") or {}
+        if not isinstance(lifetime, Mapping) or set(lifetime) - {"turns", "hours", "tokens"}:
+            raise ValueError("lifetime is {turns, hours, tokens}")
+        route_mode = str(body.get("route_mode", "merge_gate"))
+        if route_mode not in ROUTE_MODES:
+            raise ValueError(f"route_mode is one of {sorted(ROUTE_MODES)}")
+        probe_rate = _num(body.get("probe_rate", 0.0), "probe_rate")
+        if probe_rate > 1:
+            raise ValueError("probe_rate is a share, 0 to 1")
+        return SwarmSpec(
+            swarm=swarm, seq=int(seq), lanes=lanes,
+            template={"id": str(template["id"]), "version": str(template["version"])},
+            pools=tuple(pools),
+            usd_total=_num(budgets.get("usd_total", 0), "usd_total"),
+            usd_per_hour=_num(budgets.get("usd_per_hour", 0), "usd_per_hour"),
+            lifetime={k: _int(v, f"lifetime {k}", 10**9) for k, v in lifetime.items()},
+            route_mode=route_mode, probe_rate=probe_rate)
+    except (ValueError, TypeError) as exc:
+        return Refusal(f"not a swarm spec: {exc}")
+
+
+def effective(spec: SwarmSpec) -> Effective:
+    """A spec version as it stands before any command."""
+    return Effective(spec=spec, usd_per_hour=spec.usd_per_hour, lanes={
+        name: LaneState(replicas=dict(lane.replicas), open_prs=lane.open_prs,
+                        open_prs_per_agent=lane.open_prs_per_agent)
+        for name, lane in spec.lanes.items()})
+
+
+def matches(selector: Mapping[str, str], labels: Mapping[str, str]) -> bool:
+    """Whether an agent with these spawn labels is selected. Every key must
+    match. An empty selector selects the whole swarm."""
+    return all(str(labels.get(k, "")) == str(v) for k, v in selector.items())
+
+
+def _selector(command: Mapping) -> dict[str, str]:
+    # the whole swarm only when it says so ({}): a missing or ill-typed
+    # selector is a mistake, never everything
+    raw = command.get("selector")
+    if not isinstance(raw, Mapping) or set(raw) - SELECTOR_KEYS or \
+            not all(isinstance(v, str) and v for v in raw.values()):
+        raise ValueError(f"a selector names only {sorted(SELECTOR_KEYS)}")
+    return {str(k): str(v) for k, v in raw.items()}
+
+
+def apply_command(eff: Effective, command: Mapping) -> Effective | Refusal:
+    """``eff`` narrowed by one command body (already verified). Returns a new
+    state, or a refusal when the command would widen, names another spec
+    version, or is outside the closed set."""
+    if not isinstance(command, Mapping):
+        return Refusal("a command is a map")
+    action = command.get("action")
+    if not isinstance(action, str) or action not in NARROWING_ACTIONS or action == "floor":
+        return Refusal(f"{action!r} is not a swarm command (the closed narrowing set)")
+    if command.get("swarm") != eff.spec.swarm:
+        return Refusal("the command names another swarm")
+    if command.get("spec_seq") != eff.spec.seq:
+        return Refusal("the command was signed against another spec version")
+    doc = command.get("doc_id")
+    if not isinstance(doc, str) or not doc:
+        return Refusal("a command names its doc_id")
+    if doc in eff.applied:
+        return Refusal("this command was already applied")
+    try:
+        sel = _selector(command)
+        params = command.get("params") or {}
+        if not isinstance(params, Mapping):
+            raise TypeError("params is a map")
+        out = dataclasses.replace(
+            eff, lanes={k: dataclasses.replace(v, replicas=dict(v.replicas))
+                        for k, v in eff.lanes.items()},
+            held=list(eff.held), recycle=list(eff.recycle), applied=[*eff.applied, doc])
+        lane = sel.get("lane")
+        if lane is not None and lane not in out.lanes:
+            raise ValueError(f"no lane {lane!r}")
+        lanes = [out.lanes[lane]] if lane else list(out.lanes.values())
+        lane_wide = set(sel) <= {"lane"}
+        if action == "scale_down":
+            if not lane_wide:
+                raise ValueError("scale_down selects lanes (a cohort shrinks by its lane's "
+                                 "variant)")
+            want = params.get("replicas")
+            for state in lanes:
+                if isinstance(want, Mapping) and set(want) - set(state.replicas):
+                    raise ValueError(f"no variant {sorted(set(want) - set(state.replicas))}")
+                for variant, now in state.replicas.items():
+                    new = want.get(variant, now) if isinstance(want, Mapping) else want
+                    new = _int(new, "replicas", MAX_REPLICAS)
+                    if new > now:
+                        raise ValueError(f"replicas only decrease ({variant}: {now} → {new})")
+                    state.replicas[variant] = new
+        elif action == "throttle":
+            if set(params) - {"open_prs", "open_prs_per_agent", "usd_per_hour"} or not params:
+                raise ValueError("throttle lowers open_prs, open_prs_per_agent or usd_per_hour")
+            if not lane_wide:
+                raise ValueError("throttle selects lanes")
+            if "usd_per_hour" in params and sel:
+                raise ValueError("usd_per_hour is the swarm's: throttle it with no selector")
+            for key in ("open_prs", "open_prs_per_agent"):
+                if key in params:
+                    for state in lanes:
+                        new = _int(params[key], key, MAX_REPLICAS)
+                        if new > getattr(state, key):
+                            raise ValueError(f"{key} only decreases")
+                        setattr(state, key, new)
+            if "usd_per_hour" in params:
+                new = _num(params["usd_per_hour"], "usd_per_hour")
+                if new > out.usd_per_hour:
+                    raise ValueError("usd_per_hour only decreases")
+                out.usd_per_hour = new
+        elif action == "halt_merge_train":
+            out.merge_halted = True
+        elif action == "recycle":
+            out.recycle.append((sel, int(command.get("issued_at") or 0)))
+        else:                     # pause, drain, stop, quarantine
+            if lane_wide:
+                flag = {"pause": "paused", "drain": "draining", "stop": "stopped",
+                        "quarantine": "quarantined"}[str(action)]
+                for state in lanes:
+                    setattr(state, flag, True)
+            else:
+                out.held.append((str(action), sel))
+        return out
+    except (ValueError, TypeError) as exc:
+        return Refusal(f"the command does not narrow: {exc}")
+
+
+def holds(eff: Effective, labels: Mapping[str, str]) -> set[str]:
+    """The narrowing actions in force for one agent, by its spawn labels."""
+    out = {a for a, sel in eff.held if matches(sel, labels)}
+    state = eff.lanes.get(str(labels.get("lane", "")))
+    if state is not None:
+        out |= {a for a, on in (("pause", state.paused), ("drain", state.draining),
+                                ("stop", state.stopped), ("quarantine", state.quarantined))
+                if on}
+    if eff.merge_halted:
+        out.add("halt_merge_train")
+    return out

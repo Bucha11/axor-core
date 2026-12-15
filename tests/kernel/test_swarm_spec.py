@@ -1,0 +1,118 @@
+"""Plans M1, M4 and M5: a swarm's signed spec, and the closed set of commands
+that only narrow it."""
+from __future__ import annotations
+
+import pytest
+
+from axor_core.kernel import swarm as sw
+from axor_core.kernel.org import Refusal
+
+SPEC = {
+    "swarm": "bot",
+    "lanes": {"answers": {"replicas": {"claude": 40, "gpt": 30}, "focus": "answers",
+                          "open_prs": 20},
+              "safety": {"replicas": 10, "open_prs": 5}},
+    "template": {"id": "worker", "version": "7"},
+    "pools": ["laptops"],
+    "budgets": {"usd_total": 500, "usd_per_hour": 20},
+    "lifetime": {"turns": 200, "hours": 6},
+    "route_mode": "merge_gate",
+    "probe_rate": 0.05,
+}
+
+
+def _eff(seq: int = 3) -> sw.Effective:
+    spec = sw.parse_spec(SPEC, seq)
+    assert isinstance(spec, sw.SwarmSpec)
+    return sw.effective(spec)
+
+
+def _cmd(action: str, selector=None, params=None, seq: int = 3, doc: str = "c1") -> dict:
+    return {"action": action, "swarm": "bot", "spec_seq": seq, "doc_id": doc,
+            "selector": selector or {}, "params": params or {}}
+
+
+def test_m1_a_spec_reads_strictly() -> None:
+    eff = _eff()
+    assert eff.lanes["answers"].replicas == {"claude": 40, "gpt": 30}
+    assert eff.lanes["safety"].replicas == {"default": 10}
+    for bad in ({**SPEC, "lanez": {}}, {**SPEC, "lanes": {}},
+                {**SPEC, "lanes": {"x": {"replicas": -1}}},
+                {**SPEC, "lanes": {"x": {"replicas": 1, "spawn": True}}},
+                {**SPEC, "route_mode": "yolo"}, {**SPEC, "probe_rate": 2},
+                {**SPEC, "pools": []}, {**SPEC, "template": {"id": "w"}}):
+        assert isinstance(sw.parse_spec(bad, 1), Refusal)
+
+
+def test_m5_a_command_raising_replicas_is_refused_a_lowering_one_applies() -> None:
+    eff = _eff()
+    up = sw.apply_command(eff, _cmd("scale_down", {"lane": "answers"},
+                                    {"replicas": {"claude": 50}}))
+    assert isinstance(up, Refusal) and "only decrease" in up.reason
+    down = sw.apply_command(eff, _cmd("scale_down", {"lane": "answers"},
+                                      {"replicas": {"claude": 10}}))
+    assert down.lanes["answers"].replicas == {"claude": 10, "gpt": 30}
+    assert eff.lanes["answers"].replicas["claude"] == 40          # the old state stands
+
+
+@pytest.mark.parametrize("params", [{"open_prs": 30}, {"usd_per_hour": 21},
+                                    {"open_prs_per_agent": 2}])
+def test_m5_throttle_only_lowers(params) -> None:
+    assert isinstance(sw.apply_command(_eff(), _cmd("throttle", {"lane": "safety"}, params)),
+                      Refusal)
+
+
+@pytest.mark.parametrize("action", ["resume", "lift_breaker", "scale_up", "floor"])
+def test_m5_what_widens_is_not_a_command(action) -> None:
+    assert isinstance(sw.apply_command(_eff(), _cmd(action)), Refusal)
+
+
+def test_m5_a_command_is_bound_to_its_spec_version_and_taken_once() -> None:
+    eff = _eff(3)
+    assert isinstance(sw.apply_command(eff, _cmd("pause", {"lane": "safety"}, seq=2)), Refusal)
+    once = sw.apply_command(eff, _cmd("pause", {"lane": "safety"}))
+    assert isinstance(sw.apply_command(once, _cmd("pause", {"lane": "safety"})), Refusal)
+    # a new spec version raising replicas starts from its own word
+    newer = sw.parse_spec({**SPEC, "lanes": {**SPEC["lanes"], "safety": {"replicas": 20}}}, 4)
+    assert sw.effective(newer).lanes["safety"].replicas == {"default": 20}
+
+
+def test_m4_an_agent_is_selected_by_its_spawn_labels_never_its_own_word() -> None:
+    eff = sw.apply_command(_eff(), _cmd("pause", {"lane": "safety"}))
+    spawned_answers = {"lane": "answers", "slot": "answers-3", "host": "h1"}
+    assert "pause" not in sw.holds(eff, spawned_answers)
+    # it says it is on lane safety; its spawn label still says answers
+    claims = {**spawned_answers, "claimed_lane": "safety"}
+    assert "pause" not in sw.holds(eff, claims)
+    assert "pause" in sw.holds(eff, {"lane": "safety", "slot": "safety-1"})
+
+
+def test_m5_a_finer_selector_holds_only_the_agents_it_matches() -> None:
+    eff = sw.apply_command(_eff(), _cmd("quarantine", {"lane": "answers", "cohort": "c2"}))
+    assert sw.holds(eff, {"lane": "answers", "cohort": "c2"}) == {"quarantine"}
+    assert sw.holds(eff, {"lane": "answers", "cohort": "c1"}) == set()
+    assert isinstance(sw.apply_command(eff, _cmd("pause", {"lane": "nope"}, doc="c2")), Refusal)
+    assert isinstance(sw.apply_command(eff, _cmd("pause", {"mood": "x"}, doc="c3")), Refusal)
+
+
+@pytest.mark.parametrize("command", [
+    _cmd("throttle", {}, {"usd_per_hour": float("nan")}),
+    {k: v for k, v in _cmd("stop").items() if k != "selector"},
+    {**_cmd("stop"), "selector": []},
+    _cmd("throttle", {"lane": "answers", "cohort": "c1"}, {"open_prs_per_agent": 0}),
+    _cmd("throttle", {"lane": "answers"}, {"usd_per_hour": 1}),
+    _cmd("scale_down", {"lane": "answers"}, {"replicas": {"Claude": 0}}),
+    {**_cmd("pause"), "doc_id": ""},
+    {**_cmd("pause"), "action": ["pause"]},
+])
+def test_m5_a_mistaken_command_is_refused_never_the_whole_swarm(command) -> None:
+    assert isinstance(sw.apply_command(_eff(), command), Refusal)
+
+
+def test_m1_two_lanes_never_name_the_same_slot() -> None:
+    from axor_core.kernel.controller import Host, reconcile
+
+    spec = {**SPEC, "lanes": {"a": {"replicas": {"v1-x": 1}}, "a-v1": {"replicas": {"x": 1}}}}
+    rnd = reconcile(sw.effective(sw.parse_spec(spec, 1)), [], [Host("h", "laptops", 9)], 0.0)
+    names = [e["slot"] for e in rnd.events]
+    assert len(names) == len(set(names)) == 2
