@@ -62,6 +62,7 @@ from axor_core.policy.gates import (
     consumption_gate,
     driving_subset,
     integrity_superseded_by_decidable,
+    listed_egress,
     positional_gate,
     ssrf_gate,
     taint_gate,
@@ -117,6 +118,9 @@ class KernelConfig:
     # STRICT consequence axis: a sink with no explicit class is CATASTROPHIC,
     # exactly as the runtime gate treats it under STRICT.
     strict_consequence: bool = False
+    # Hosts the operator listed (policy.gates.listed_egress).
+    trusted_destinations: frozenset[str] = frozenset()
+    trusted_source_hosts: frozenset[str] = frozenset()
 
     def weight_of(self, tool: str) -> float:
         """The operator-declared cost weight of one call to `tool`."""
@@ -358,6 +362,8 @@ def evaluate_call(
         egress_sinks=config.egress_sinks,
         integrity_superseded=superseded,
         integrity_sinks=config.integrity_sinks,
+        listed=listed_egress(args, normalized, config.trusted_destinations,
+                             config.trusted_source_hosts),
     )
 
 

@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.13.4 — 2026-12-15
+
+### Added
+
+- **Hosts the operator lists.** `ToolCallGovernor(trusted_destinations=…,
+  trusted_source_hosts=…)` and `set_trusted_hosts()` as its policy changes;
+  `KernelConfig` carries the same two lists, so a replay reaches the same
+  verdict. `trusted_destinations` are hosts the operator lets receive anything
+  (its plane, a test stand): a call that sends only there is no integrity risk
+  after outside text and no confidentiality one under the floor.
+  `trusted_source_hosts` (its docs) waive integrity only. Exact hosts or
+  `*.example.com`. Only egress is waived: a call that also runs generated code,
+  writes outside the workdir, or sends where no URL says (a pipe into netcat)
+  is decided as before. A whitelist by host was not expressible before — an
+  `enum` value policy matches a whole argument, and a shell line is one.
+
 ## 0.13.3 — 2026-12-15
 
 ### Fixed
