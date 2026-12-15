@@ -43,6 +43,7 @@ Namespaces come from the chain, never from a document: an org_admin's are
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass, field
 from typing import Callable, Mapping, Sequence
 
@@ -304,14 +305,21 @@ def _as_strict(new: Mapping | None, old: Mapping) -> bool:
     return new.get("reason") in ("retired", "compromised")
 
 
+# a namespace segment: one name, never a path — "ada/evil" would sit inside ada's
+_SEGMENT = re.compile(r"[A-Za-z0-9_.@-]{1,128}")
+
+
 def _owner_namespace(role: str, body: Mapping, inherited: str) -> str:
+    """The owner's namespace, or "" when the name is not one segment."""
     if role == "org_admin":
         return "org"
     if role == "operator":
-        return f"operator/{body['subject']['id']}"
+        name = body["subject"]["id"]
+        return f"operator/{name}" if isinstance(name, str) and _SEGMENT.fullmatch(name) else ""
     if role == "program_owner":
         program = (body.get("constraints") or {}).get("program") or body["subject"]["id"]
-        return f"program/{program}"
+        return f"program/{program}" if isinstance(program, str) and \
+            _SEGMENT.fullmatch(program) else ""
     return inherited
 
 
@@ -379,6 +387,8 @@ def _walk(root: RootState, chain: Sequence[Mapping], now: int, crl: Mapping | No
             return Refusal(f"certificate {serial} is not in date")
         serials.append(serial)
         namespace = _owner_namespace(role, b, namespace)
+        if not namespace:
+            return Refusal(f"certificate {serial}: its owner's name is not one name")
         issuer_role, issuer_keys, issuer_threshold = role, (b["subject"]["pubkey"],), 1
         issuer_scopes, issuer_constraints, issuer_serial = scopes, constraints, serial
     return issuer_role, issuer_keys, issuer_scopes, issuer_constraints, serials, namespace

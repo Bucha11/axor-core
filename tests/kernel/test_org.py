@@ -501,3 +501,12 @@ def test_a_narrowing_command_replayed_holds_as_signed() -> None:
     stolen = o.crl([{"serial": "op-1", "reason": "compromised", "since": NOW - 8000}])
     assert isinstance(ko.chain_valid(o.root(), [o.admin, o.op], stop, NOW, stolen, fo.verify,
                                      as_signed=True), ko.Refusal)
+
+
+def test_an_operator_name_is_one_name_not_a_path_into_anothers_namespace() -> None:
+    o = Org()
+    sk, pk = fo.new_key()
+    nested = o.cert("op-x", "ada/evil", pk, "operator", issuer=("ada", "admin-1"),
+                    key=o.admin_sk)
+    got = ko.chain_valid(o.root(), [o.admin, nested], o.doc(key=sk), NOW, None, fo.verify)
+    assert isinstance(got, ko.Refusal) and "one name" in got.reason
