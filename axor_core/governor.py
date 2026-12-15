@@ -48,6 +48,7 @@ from axor_core.policy.gates import (
     consequence_gate,
     consumption_gate,
     integrity_superseded_by_decidable,
+    listed_egress,
     positional_gate,
     ssrf_gate,
     taint_gate,
@@ -193,6 +194,8 @@ class ToolCallGovernor:
         node_id: str = "",
         taint_engine: "TaintEngine | None" = None,
         workdir: "str | None" = None,
+        trusted_destinations: "set[str] | frozenset[str] | None" = None,
+        trusted_source_hosts: "set[str] | frozenset[str] | None" = None,
     ) -> None:
         self._positional_sinks = frozenset(positional_sinks or ())
         illegal = {
@@ -220,6 +223,10 @@ class ToolCallGovernor:
         # State-changing sinks whose driving args the attacker must not choose
         # (integrity check only — no confidentiality floor, no allowlist obligation).
         self._integrity_sinks = frozenset(integrity_sinks or ())
+        # Hosts the operator listed (policy.gates.listed_egress); a host keeps
+        # them current as its policy changes (set_trusted_hosts).
+        self._trusted_destinations = frozenset(trusted_destinations or ())
+        self._trusted_source_hosts = frozenset(trusted_source_hosts or ())
         # Explicitly-benign reads (trusted output that need not be tainted). Kept so
         # the per-call STRICT role check can tell "declared benign" from "forgot to
         # classify" — without it, both would fail open to a clean read.
@@ -461,6 +468,8 @@ class ToolCallGovernor:
                 tool_name, args, self._driving_args, self._value_policies
             ),
             integrity_sinks=self._integrity_sinks,
+            listed=listed_egress(args, normalized, self._trusted_destinations,
+                                 self._trusted_source_hosts),
         )
         if gd is not None:
             return _deny(gd)
@@ -475,6 +484,16 @@ class ToolCallGovernor:
                 )
             )
         return GovernanceDecision(allowed=True, args=dict(args), _normalized=normalized)
+
+    def set_trusted_hosts(
+        self,
+        destinations: "set[str] | frozenset[str] | list[str] | None" = None,
+        sources: "set[str] | frozenset[str] | list[str] | None" = None,
+    ) -> None:
+        """The operator's lists, as its policy now has them: hosts it lets
+        receive anything, and hosts it reads as its own words."""
+        self._trusted_destinations = frozenset(destinations or ())
+        self._trusted_source_hosts = frozenset(sources or ())
 
     @property
     def trace_events(self) -> "list[TraceEvent]":

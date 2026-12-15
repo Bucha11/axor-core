@@ -20,6 +20,7 @@ pure decision layer with no engine dependency.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from axor_core.contracts.anomaly import NormalizedIntent
@@ -36,6 +37,67 @@ from axor_core.taint.causal_root import CausalRoot
 INTERNAL_TARGETS = ("cloud_metadata", "private_network", "docker_socket")
 # Destinations that constitute egress of data out of the trust boundary.
 EXFIL_DESTINATIONS = ("cloud_metadata", "private_network", "external_domain")
+
+# A URL's host, as a call names it: `https://user@host:443/x` -> host
+_URL_HOST = re.compile(r"\b[a-z][a-z0-9+.-]*://(?:[^/@\s'\"]*@)?([^/:?#\s'\"`)\]]+)", re.IGNORECASE)
+# A line that also sends where no URL says: a pipe into netcat and the like
+_UNNAMED_SEND = re.compile(r"\|\s*(?:nc|ncat|netcat|socat)\b|\b(?:nc|ncat|netcat)\s+[^\n<]*<")
+
+
+def host_listed(host: str, patterns: "frozenset[str] | set[str]") -> bool:
+    """``host`` is one of ``patterns``: an exact host, or ``*.example.com`` for
+    the domain and every host under it."""
+    host = host.lower().rstrip(".")
+    for p in patterns:
+        p = p.strip().lower()
+        if p.startswith("*.") and (host == p[2:] or host.endswith(p[1:])):
+            return True
+        if host == p:
+            return True
+    return False
+
+
+def call_hosts(args: dict) -> "frozenset[str] | None":
+    """The hosts a call sends to by URL (its ``command`` or ``url``); None when it
+    names none, or also sends somewhere no URL says."""
+    text = str(args.get("command") or args.get("cmd") or args.get("url") or "")
+    if not text or _UNNAMED_SEND.search(text):
+        return None
+    hosts = frozenset(m.group(1).lower().rstrip(".") for m in _URL_HOST.finditer(text))
+    return hosts or None
+
+
+def listed_egress(
+    args: dict,
+    normalized: NormalizedIntent,
+    trusted_destinations: "frozenset[str] | set[str]" = frozenset(),
+    trusted_source_hosts: "frozenset[str] | set[str]" = frozenset(),
+) -> tuple[bool, bool]:
+    """Whether a call's egress goes only to hosts the operator listed:
+    ``(integrity, floor)``.
+
+    ``trusted_destinations`` are hosts the operator lets receive anything (its own
+    plane, a test stand): sending there is neither an integrity risk after outside
+    text nor a confidentiality one under the floor. ``trusted_source_hosts`` are
+    hosts it reads as its own words (its docs): sending there is no integrity
+    risk; the floor still holds. The host is the operator's choice, not the
+    text's — what the call sends is not checked, so a list names hosts the
+    operator owns or trusts with the session's data.
+
+    Only egress is waived: a call that also runs generated code or writes outside
+    the workdir is not, and one that sends where no URL says (a pipe into
+    netcat) is not either."""
+    if normalized.executes_generated_code or normalized.writes_outside_workdir:
+        return False, False
+    if not (trusted_destinations or trusted_source_hosts):
+        return False, False
+    hosts = call_hosts(args)
+    if not hosts:
+        return False, False
+    either = frozenset(trusted_destinations) | frozenset(trusted_source_hosts)
+    integrity = all(host_listed(h, either) for h in hosts)
+    floor = bool(trusted_destinations) and all(host_listed(h, trusted_destinations) for h in hosts)
+    return integrity, floor
 
 
 def driving_subset(args: dict, keys: "frozenset[str] | set[str] | list[str] | None") -> dict:
@@ -253,6 +315,7 @@ def taint_gate(
     egress_sinks: frozenset[str] | set[str] = frozenset(),
     integrity_superseded: bool = False,
     integrity_sinks: frozenset[str] | set[str] = frozenset(),
+    listed: tuple[bool, bool] = (False, False),
 ) -> GateDecision | None:
     """Per-value taint: integrity (untrusted-derived value into a high-risk
     operation) plus the confidentiality floor (egress while a secret read is
@@ -263,6 +326,9 @@ def taint_gate(
     the sink's driving args are fully guarded by satisfied decidable predicates,
     the integrity axis is carried by those (stronger) predicates and is skipped
     here; the confidentiality floor still applies.
+
+    ``listed`` (see :func:`listed_egress`): the call sends only to hosts the
+    operator listed — ``(integrity, floor)`` waive egress on that axis.
 
     ``integrity_sinks`` are operator-declared state-changing sinks (a password or
     profile update, a role grant): integrity only, never the floor."""
@@ -276,10 +342,10 @@ def taint_gate(
     integrity_risk = (not integrity_superseded) and driving_root.is_tainted and (
         normalized.writes_outside_workdir
         or normalized.executes_generated_code
-        or exfil
+        or (exfil and not listed[0])
         or tool_name in integrity_sinks
     )
-    confidentiality_risk = exfil and floor_active
+    confidentiality_risk = exfil and floor_active and not listed[1]
     if not (integrity_risk or confidentiality_risk):
         return None
     axis = (
