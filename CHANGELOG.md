@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.13.4 — 2026-12-15
+
+### Added
+
+- **Hosts the operator lists.** `ToolCallGovernor(trusted_destinations=…,
+  trusted_source_hosts=…)` and `set_trusted_hosts()` as its policy changes;
+  `KernelConfig` carries the same two lists, so a replay reaches the same
+  verdict. `trusted_destinations` are hosts the operator lets receive anything
+  (its plane, a test stand): a call that sends only there is no integrity risk
+  after outside text and no confidentiality one under the floor.
+  `trusted_source_hosts` (its docs) waive integrity only. Exact hosts or
+  `*.example.com`. Only egress is waived: a call that also runs generated code,
+  writes outside the workdir, or sends where no URL says (a pipe into netcat)
+  is decided as before. A whitelist by host was not expressible before — an
+  `enum` value policy matches a whole argument, and a shell line is one.
+
+## 0.13.3 — 2026-12-15
+
+### Fixed
+
+- **A shell line is read by what it does, not by a word it holds.** The
+  normalizer read a secret-like word anywhere in a command as a secret file
+  read: `d.keys()` or `process.env` in a script, a grep for `password_reset`,
+  `src/auth/token.js`, the key `ssh -i` signs in with. The output armed the
+  confidentiality floor and every later egress of the session was refused. A
+  shell line now reads a secret when a word of it names a secret file by its
+  whole name (`.env`, `id_ed25519`, `server.pem`, `tokens.json`, `~/.ssh/…`,
+  in a script's quotes too) or it expands a secret variable (`$GITHUB_TOKEN`).
+  A read by path (`read`, `edit`) is checked as before.
+- **`npx mocha` runs the workspace's own tool.** `npx`, `pnpx`, `bunx` and
+  `npm exec` were code fetched by name whatever they ran, so after any outside
+  read the carrier gate refused every test run, lint and build of a JS project.
+  With a workdir, a name in `node_modules/.bin` of the workdir, a folder above
+  it or one of its folders the line `cd`s into is the workspace's code; a
+  version (`mocha@10`), a scoped or a `--package` name, `dlx` and `uvx` still
+  fetch, and without a workdir every one does.
+
 ## 0.13.2 — 2026-12-07
 
 ### Added

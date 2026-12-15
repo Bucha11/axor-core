@@ -9,7 +9,7 @@ resolution-markers = [
 
 [[package]]
 name = "axor-core"
-version = "0.13.2"
+version = "0.13.4"
 source = { editable = "." }
 
 [package.optional-dependencies]
@@ -22,7 +22,6 @@ dev = [
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "pytest-cov" },
-    { name = "pyyaml" },
 ]
 federation = [
     { name = "cryptography" },
@@ -41,7 +40,6 @@ requires-dist = [
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.23" },
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=5.0" },
     { name = "pyyaml", marker = "extra == 'config'", specifier = ">=6.0" },
-    { name = "pyyaml", marker = "extra == 'dev'", specifier = ">=6.0" },
 ]
 provides-extras = ["federation", "config", "dev", "mutation"]
 
