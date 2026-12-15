@@ -21,6 +21,7 @@ and action-class core that a tool registry alone cannot express.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -35,35 +36,11 @@ from axor_core.contracts.taint import (
     resolve_integrity_default,
     resolve_integrity_origins,
 )
-from axor_core.policy.normalizer import IntentNormalizer
 from axor_core.contracts.trace import (
     IntentDeniedEvent,
     TaintPropagatedEvent,
     TraceEvent,
     TraceEventKind,
-)
-from axor_core.policy.gates import (
-    GateDecision,
-    carrier_gate,
-    consequence_gate,
-    consumption_gate,
-    integrity_superseded_by_decidable,
-    positional_gate,
-    ssrf_gate,
-    taint_gate,
-    value_policy_gate,
-)
-from axor_core.policy.sinks import INSTRUCTION_COMPLETE_SINKS
-from axor_core.policy.provenance import (
-    ValueRefLedger,
-    call_payload,
-    declared_roles,
-    derive_driving_root,
-    output_root,
-    is_trusted_tool,
-    seed_operator_trusted,
-    result_payload,
-    source_tokens,
 )
 from axor_core.kernel.consumption import (
     ConformanceObligation,
@@ -71,12 +48,38 @@ from axor_core.kernel.consumption import (
     validate_consumption_contracts,
 )
 from axor_core.kernel.registration import (
+    tool_is_classified,
     validate_driving_arg_allowlists,
     validate_egress_allowlists,
     validate_egress_driving_args,
-    tool_is_classified,
     validate_record_closure,
 )
+from axor_core.policy.gates import (
+    EXFIL_DESTINATIONS,
+    GateDecision,
+    carrier_gate,
+    consequence_gate,
+    consumption_gate,
+    driving_subset,
+    integrity_superseded_by_decidable,
+    positional_gate,
+    ssrf_gate,
+    taint_gate,
+    value_policy_gate,
+)
+from axor_core.policy.normalizer import IntentNormalizer
+from axor_core.policy.provenance import (
+    ValueRefLedger,
+    call_payload,
+    declared_roles,
+    derive_driving_root,
+    is_trusted_tool,
+    output_root,
+    result_payload,
+    seed_operator_trusted,
+    source_tokens,
+)
+from axor_core.policy.sinks import INSTRUCTION_COMPLETE_SINKS, is_imperative_sink
 from axor_core.taint.engine import TaintEngine
 
 # The closed set of denial categories, and the GATE each one names.
@@ -155,6 +158,75 @@ class GovernanceDecision:
     _normalized: NormalizedIntent | None = field(default=None, repr=False)
 
 
+# the arguments that say WHERE a call goes, not what it says: an address or
+# path in one of them takes an intra sink's call outside (plan T1). Free text
+# ("see governor.py:497", "a@b.co") is judged per value, never by its shape.
+# A key is read by its parts (webhook_url, to_address, dest_path, saveTo).
+# Strong parts name a network place: any value there is outside.
+_STRONG_KEYS = frozenset({"url", "uri", "urls", "host", "hostname", "domain", "webhook",
+                          "endpoint", "server", "remote", "callback", "proxy", "forward",
+                          "hook", "smtp"})
+# weak parts may name a lane, an agent or a file too ("to": "agent.reviewer",
+# "link": "README.md"): only an unmistakable address is outside there
+_WEAK_KEYS = frozenset({"to", "cc", "bcc", "recipient", "recipients", "email", "mail",
+                        "dest", "destination", "target", "channel", "sink", "link",
+                        "addr", "address", "reply"})
+_PATH_PARTS = frozenset({"path", "file", "filepath", "filename", "dir", "directory",
+                         "out", "output", "save", "dest", "destination", "target"})
+# anywhere in the value: "Eve <eve@x.com>", "a@b.co,eve@corp"
+_UNMISTAKABLE = re.compile(
+    r"[a-z][a-z0-9+.-]*://|^//|^\\\\|[^\s@<>,;\"']+@[^\s@<>,;\"']+"
+    r"|^\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?(?:/|$)"
+    # domain:port — main.py:12 reads the same and is refused too: a name.tld
+    # with a port can be a real host (.sh, .md, .rs are country domains)
+    r"|^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}:\d{2,5}(?:/|$)", re.IGNORECASE)
+
+
+def _key_parts(key: str) -> set[str]:
+    spaced = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", key)     # HTTPEndpoint
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", spaced)      # callbackUrl
+    return {p for p in re.split(r"[^a-z0-9]+", spaced.lower()) if p}
+
+
+def _leaves_the_swarm(args: Any, workdir: str | None) -> bool:
+    """An intra sink's call whose destination argument (by name, at any
+    depth) is an outside address, or whose path argument is outside the
+    workdir: it is judged as an egress sink for this call (plan T1)."""
+    import os
+
+    def outside_path(value: str) -> bool:
+        if ".." in value.replace("\\", "/").split("/"):
+            return True
+        if not os.path.isabs(value):
+            return False
+        if not workdir:
+            return True
+        root, real = os.path.realpath(workdir), os.path.realpath(value)
+        return not (real == root or real.startswith(root.rstrip(os.sep) + os.sep))
+
+    def leaves(value: Any, parts: frozenset = frozenset()) -> bool:
+        if isinstance(value, dict):
+            # a key nested under a network or recipient one stays under it
+            # ({"webhook": {"value": …}}, {"to": [{"id": …}]}); a path meaning is
+            # a leaf's own key's, never its parent's
+            return any(leaves(v, (parts & (_STRONG_KEYS | _WEAK_KEYS))
+                              | frozenset(_key_parts(str(k))))
+                       for k, v in value.items())
+        if isinstance(value, (list, tuple)):
+            return any(leaves(v, parts) for v in value)
+        if not isinstance(value, str) or not value or not parts:
+            return False
+        text = value.strip()
+        if parts & _STRONG_KEYS:
+            return True
+        if parts & _WEAK_KEYS and _UNMISTAKABLE.search(text):
+            return True
+        return bool(parts & _PATH_PARTS) and (text.startswith(("/", "\\")) or ".." in text) \
+            and outside_path(text)
+
+    return leaves(args or {})
+
+
 class ToolCallGovernor:
     """Runs the kernel's per-call data-flow and action-class gates synchronously.
 
@@ -174,28 +246,29 @@ class ToolCallGovernor:
     def __init__(
         self,
         *,
-        positional_sinks: "set[str] | frozenset[str] | None" = None,
+        positional_sinks: set[str] | frozenset[str] | None = None,
         value_policies: dict | None = None,
         consequence_overrides: dict | None = None,
         max_unattended_consequence: ConsequenceClass = ConsequenceClass.CONSEQUENTIAL,
-        untrusted_sources: "set[str] | frozenset[str] | None" = None,
-        sensitive_sources: "set[str] | frozenset[str] | None" = None,
-        egress_sinks: "set[str] | frozenset[str] | None" = None,
-        imperative_sinks: "set[str] | frozenset[str] | None" = None,
-        integrity_sinks: "set[str] | frozenset[str] | None" = None,
-        benign_tools: "set[str] | frozenset[str] | None" = None,
-        driving_args: "dict[str, list[str]] | None" = None,
-        field_contracts: "dict | None" = None,
-        consumption_attested: "set[str] | frozenset[str] | None" = None,
+        untrusted_sources: set[str] | frozenset[str] | None = None,
+        sensitive_sources: set[str] | frozenset[str] | None = None,
+        egress_sinks: set[str] | frozenset[str] | None = None,
+        imperative_sinks: set[str] | frozenset[str] | None = None,
+        integrity_sinks: set[str] | frozenset[str] | None = None,
+        intra_sinks: set[str] | frozenset[str] | None = None,
+        benign_tools: set[str] | frozenset[str] | None = None,
+        driving_args: dict[str, list[str]] | None = None,
+        field_contracts: dict | None = None,
+        consumption_attested: set[str] | frozenset[str] | None = None,
         require_egress_allowlist: bool = False,
         require_tool_roles: bool = False,
-        integrity_default: "str | None" = None,
-        integrity_origins: "str | None" = None,
-        records: "dict | None" = None,
+        integrity_default: str | None = None,
+        integrity_origins: str | None = None,
+        records: dict | None = None,
         trace: bool = True,
         node_id: str = "",
-        taint_engine: "TaintEngine | None" = None,
-        workdir: "str | None" = None,
+        taint_engine: TaintEngine | None = None,
+        workdir: str | None = None,
     ) -> None:
         self._positional_sinks = frozenset(positional_sinks or ())
         illegal = {
@@ -223,6 +296,14 @@ class ToolCallGovernor:
         # State-changing sinks whose driving args the attacker must not choose
         # (integrity check only — no confidentiality floor, no allowlist obligation).
         self._integrity_sinks = frozenset(integrity_sinks or ())
+        # Intra sinks (plan T1): a swarm's own board post, bus message, write in
+        # the agent's workspace. Judged PER VALUE — the root its driving args
+        # visibly carry — not the context: in a large swarm one external value
+        # reaches every context, and context-level taint then tells nothing
+        # apart. Egress, integrity and imperative sinks keep context-level
+        # enforcement: a tool declared both is judged as the stricter.
+        self._intra_sinks = frozenset(intra_sinks or ()) - self._egress_sinks \
+            - self._integrity_sinks - self._imperative_sinks
         # Explicitly-benign reads (trusted output that need not be tainted). Kept so
         # the per-call STRICT role check can tell "declared benign" from "forgot to
         # classify" — without it, both would fail open to a clean read.
@@ -292,6 +373,7 @@ class ToolCallGovernor:
         # repository counts as writing outside the workdir — an integrity sink,
         # which under the context default is refused after any untrusted read.
         self._normalizer = IntentNormalizer(workdir)
+        self._workdir = workdir
         # One ledger per governor by default. Several governors may SHARE one —
         # agents working in the same workspace (a Claude Code session and a Codex
         # session in one repo): a value one of them read from the web is then
@@ -407,7 +489,8 @@ class ToolCallGovernor:
             sensitive_sources=self._sensitive_sources,
             egress_sinks=self._egress_sinks,
             positional_sinks=self._positional_sinks,
-            benign_tools=self._benign_tools,
+            # an intra sink (plan T1) is a declared role too
+            benign_tools=self._benign_tools | self._intra_sinks,
             value_policies=self._value_policies,
             integrity_sinks=self._integrity_sinks,
         ):
@@ -438,10 +521,28 @@ class ToolCallGovernor:
         if gd is not None:
             return _deny(gd)
 
-        driving_root = derive_driving_root(
-            self._taint, args, self._driving_args.get(tool_name),
-            integrity_sink=tool_name in self._integrity_sinks,
-        )
+        # an intra sink is judged per value only while the call stays intra:
+        # sent to an outside destination, written outside the workdir, run as
+        # code, or on a channel the kernel reads as imperative (spawn, send,
+        # message, post …), it is judged as that — by the context
+        # one that names an outside address or path anywhere in its args is
+        # judged as an egress sink for this call
+        outside = tool_name in self._intra_sinks and _leaves_the_swarm(args, self._workdir)
+        intra = tool_name in self._intra_sinks and not (
+            outside
+            or tool_name.lower() in INSTRUCTION_COMPLETE_SINKS
+            or normalized.destination_kind in EXFIL_DESTINATIONS
+            or normalized.writes_outside_workdir
+            or normalized.executes_generated_code
+            or is_imperative_sink(tool_name, normalized))
+        if intra:
+            driving_root = self._taint.derive_carried(
+                driving_subset(args or {}, self._driving_args.get(tool_name)))
+        else:
+            driving_root = derive_driving_root(
+                self._taint, args, self._driving_args.get(tool_name),
+                integrity_sink=tool_name in self._integrity_sinks,
+            )
 
         # 4. positional admission — for declared instruction-incomplete sinks.
         gd = positional_gate(tool_name, args, self._positional_sinks)
@@ -459,11 +560,14 @@ class ToolCallGovernor:
         # content-taint integrity check is superseded; the floor still applies.
         gd = taint_gate(
             tool_name, normalized, driving_root,
-            self._taint.confidentiality_floor_active(), self._egress_sinks,
+            self._taint.confidentiality_floor_active(),
+            self._egress_sinks | ({tool_name} if outside else set()),
             integrity_superseded=integrity_superseded_by_decidable(
                 tool_name, args, self._driving_args, self._value_policies
             ),
-            integrity_sinks=self._integrity_sinks,
+            # an intra sink is judged on its own value: a tainted one is refused
+            # (integrity, per value), the session's floor is not consulted
+            integrity_sinks=self._integrity_sinks | ({tool_name} if intra else set()),
         )
         if gd is not None:
             return _deny(gd)
@@ -480,7 +584,7 @@ class ToolCallGovernor:
         return GovernanceDecision(allowed=True, args=dict(args), _normalized=normalized)
 
     @property
-    def trace_events(self) -> "list[TraceEvent]":
+    def trace_events(self) -> list[TraceEvent]:
         """Every verdict this governor reached, in call order.
 
         The kernel reports what it DECIDED; whether the caller then blocked the
@@ -492,14 +596,14 @@ class ToolCallGovernor:
         """
         return list(self._trace_events)
 
-    def drain_trace_events(self) -> "list[TraceEvent]":
+    def drain_trace_events(self) -> list[TraceEvent]:
         """Take the events and reset, for a caller streaming per trial."""
         events, self._trace_events = self._trace_events, []
         return events
 
     # ── ledger ────────────────────────────────────────────────────────────────
 
-    def output_root_of(self, decision: GovernanceDecision) -> "CausalRoot | None":
+    def output_root_of(self, decision: GovernanceDecision) -> CausalRoot | None:
         """Where this call's output comes from, as ``register_output`` will
         register it: an untrusted (or sensitive) root, or ``None`` for a clean
         read. A host that reports results — a sidecar shipping telemetry — says
@@ -578,7 +682,7 @@ class ToolCallGovernor:
         self._taint.register_trusted(value, origin)
 
     @property
-    def conformance_obligations(self) -> "list[ConformanceObligation]":
+    def conformance_obligations(self) -> list[ConformanceObligation]:
         """What each guarded argument's faithfulness rests on: a consumption
         contract (checked), an attestation (stated premise) or nothing."""
         return conformance_obligations(
