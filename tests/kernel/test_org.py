@@ -473,3 +473,31 @@ def test_revocation_fresh_is_the_orgs_word() -> None:
     # an operator's freshness is not the org's
     assert ko.revocation_fresh(o.root(), o.freshness({}), [o.admin, o.op, o.fresh], None, NOW,
                                fo.verify) is not None
+
+
+def test_the_org_brake_narrows_and_never_resumes() -> None:
+    o = Org()
+    brake = o.doc("command", action="pause", key=o.admin_sk, namespace="org/brake",
+                  not_after=NOW + 300)
+    _ok(ko.chain_valid(o.root(), [o.admin], brake, NOW, None, fo.verify))
+    resume = o.doc("command", action="resume", key=o.admin_sk, namespace="org/brake",
+                   not_after=NOW + 300)
+    assert "narrow" in ko.chain_valid(o.root(), [o.admin], resume, NOW, None, fo.verify).reason
+    # an operator resumes its own
+    _ok(ko.chain_valid(o.root(), [o.admin, o.op],
+                       o.doc("command", action="resume", not_after=NOW + 300), NOW, None,
+                       fo.verify))
+
+
+def test_a_narrowing_command_replayed_holds_as_signed() -> None:
+    o = Org()
+    stop = o.doc("command", action="stop", issued_at=NOW - 7200, not_after=NOW - 6900)
+    assert "expired" in ko.chain_valid(o.root(), [o.admin, o.op], stop, NOW, None,
+                                       fo.verify).reason
+    _ok(ko.chain_valid(o.root(), [o.admin, o.op], stop, NOW, None, fo.verify, as_signed=True))
+    retired = o.crl([{"serial": "op-1", "reason": "retired"}])
+    _ok(ko.chain_valid(o.root(), [o.admin, o.op], stop, NOW, retired, fo.verify,
+                       as_signed=True))
+    stolen = o.crl([{"serial": "op-1", "reason": "compromised", "since": NOW - 8000}])
+    assert isinstance(ko.chain_valid(o.root(), [o.admin, o.op], stop, NOW, stolen, fo.verify,
+                                     as_signed=True), ko.Refusal)

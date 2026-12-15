@@ -68,12 +68,12 @@ MAY_ISSUE: dict[str, frozenset[str]] = {
 # what each role may sign (beyond the certificates it may issue)
 MAY_SIGN: dict[str, frozenset[str]] = {
     "root": frozenset({"crl"}),
-    "org_admin": frozenset({"crl", "org_ceiling", "intra_promotion", "narrowing",
-                            "coding_policy"}),   # the org's own team policy
+    "org_admin": frozenset({"crl", "org_ceiling", "intra_promotion", "command",
+                            "coding_policy"}),   # command: the org brake, narrowing only
     "operator": frozenset({"spec", "policy", "coding_policy", "route", "approval", "revert",
                            "command", "grant"}),
     "program_owner": frozenset({"program", "program_ceiling", "approval", "revert",
-                                "narrowing"}),
+                                "command"}),     # narrowing only, for its program
     "service:swarm": frozenset({"receipt", "card"}),
     "service:signer": frozenset({"spawn_order", "lease_order", "merge_order"}),
     "service:gate": frozenset({"gate_result"}),
@@ -89,8 +89,14 @@ CONFIG_KINDS = frozenset({"spec", "policy", "coding_policy", "route", "approval"
                           "program", "program_ceiling", "org_ceiling", "intra_promotion"})
 # statements an operator signs only when its scopes list them (T1)
 SCOPED_KINDS = frozenset({"declassify", "attest_source"})
-# the commands that only narrow: all an ops_delegate may sign (plan O3)
-NARROWING_ACTIONS = frozenset({"pause", "stop", "kill", "cap", "quarantine", "drain"})
+# The closed narrowing set (plan O3), defined once: what an ops_delegate, an
+# org_admin (the org brake) or a program_owner may command. Not in it: resume
+# and lift (they widen), a revert (a write), reassigning work (it widens that
+# one). "floor" is G7's level floor, which only rises.
+NARROWING_ACTIONS = frozenset({"pause", "drain", "stop", "throttle", "quarantine",
+                               "recycle", "scale_down", "halt_merge_train", "floor"})
+# roles whose commands must be narrowing
+NARROWING_ONLY = frozenset({"service:ops_delegate", "org_admin", "program_owner"})
 
 
 @dataclass(frozen=True)
@@ -398,7 +404,8 @@ def cert_valid(root: RootState, chain: Sequence[Mapping], now: int, crl: Mapping
 
 
 def chain_valid(root: RootState, chain: Sequence[Mapping], statement: Mapping, now: int,
-                crl: Mapping | None, verify: Verify) -> Authority | Refusal:
+                crl: Mapping | None, verify: Verify, *,
+                as_signed: bool = False) -> Authority | Refusal:
     """Whether ``statement`` is signed under a valid chain to ``root``: every
     certificate issued by one that may issue it, scopes only narrowing and
     constraints only adding, none revoked; the statement's kind one its
@@ -409,7 +416,12 @@ def chain_valid(root: RootState, chain: Sequence[Mapping], statement: Mapping, n
     is current is :func:`may_widen`'s word). Everything else — commands,
     orders, gate results, host facts — is checked at use: every certificate
     in date now, none on the CRL for any reason. ``crl`` is the CRL the
-    machine holds (accepted through :func:`crl_valid`)."""
+    machine holds (accepted through :func:`crl_valid`).
+
+    ``as_signed``: check any kind as of its ``issued_at`` and past its
+    ``not_after`` — for a narrowing command replayed after a restart, which
+    holds because it was signed, not because it is still fresh (a compromise
+    ``since`` before it still voids it)."""
     s = statement["body"]
     kind = str(s.get("kind"))
     if s.get("org") != root.org:
@@ -426,7 +438,7 @@ def chain_valid(root: RootState, chain: Sequence[Mapping], statement: Mapping, n
     signed_at = int(s.get("issued_at", now))
     if signed_at > now + CLOCK_SKEW:
         return Refusal("the statement is dated in the future")
-    at_use = kind not in CONFIG_KINDS
+    at_use = kind not in CONFIG_KINDS and not as_signed
     walked = _walk(root, chain, now, crl, verify, at_use, signed_at)
     if isinstance(walked, Refusal):
         return walked
@@ -435,8 +447,9 @@ def chain_valid(root: RootState, chain: Sequence[Mapping], statement: Mapping, n
     if kind not in MAY_SIGN.get(issuer_role, frozenset()) and not (
             kind in SCOPED_KINDS and kind in (issuer_scopes or ())):
         return Refusal(f"a {issuer_role} may not sign a {kind}")
-    if issuer_role == "service:ops_delegate" and s.get("action") not in NARROWING_ACTIONS:
-        return Refusal("an ops delegate signs only commands that narrow")
+    if kind == "command" and issuer_role in NARROWING_ONLY and \
+            s.get("action") not in NARROWING_ACTIONS:
+        return Refusal(f"a {issuer_role} signs only commands that narrow")
     if not _met(statement, issuer_keys, 1, verify):
         return Refusal("the statement is not signed by its certificate's key")
     if kind != "crl" and not _within(str(s.get("namespace", "")), namespace):
@@ -445,7 +458,7 @@ def chain_valid(root: RootState, chain: Sequence[Mapping], statement: Mapping, n
     for k, v in issuer_constraints.items():
         if k != "namespace" and scope.get(k) != v:
             return Refusal(f"the statement is outside its signer's constraints ({k})")
-    if s.get("not_after") is not None and now > int(s["not_after"]):
+    if not as_signed and s.get("not_after") is not None and now > int(s["not_after"]):
         return Refusal("the statement has expired")
     return Authority(org=root.org, signer=str(leaf["subject"]["id"]), role=issuer_role,
                      serial=serials[-1], scopes=issuer_scopes or (),
