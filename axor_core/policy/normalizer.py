@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import re
+import shlex
 from urllib.parse import urlparse
 
 from axor_core.contracts.anomaly import NormalizedIntent
@@ -85,15 +86,84 @@ _DOCKER_SOCKET_PATTERN = re.compile(r"/var/run/docker\.sock")
 _URL_PATTERN = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
 
 
+# A heredoc's opening (`<<EOF`, `<<-'PY'`) and the shell programs whose
+# heredoc is more shell
+_HEREDOC = re.compile(r"<<-?\s*(['\"]?)([\w.-]+)\1")
+_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
+# Commands a heredoc only gives text to write: its body is data, not code
+_WRITES_TEXT = frozenset({"cat", "tee"})
+
+
+def _heredocs(cmd: str) -> tuple[str, list[tuple[str, str]]]:
+    """The shell line without its heredoc bodies, and each body with the
+    program it is given to (`cat > f.py <<'EOF' … EOF` → ("cat", body))."""
+    lines = cmd.split("\n")
+    shell: list[str] = []
+    bodies: list[tuple[str, str]] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        shell.append(line)
+        i += 1
+        for m in _HEREDOC.finditer(line):
+            before = re.split(r"&&|\|\||[;|&(]", line[: m.start()])[-1].split()
+            program = before[0].rsplit("/", 1)[-1] if before else ""
+            body: list[str] = []
+            while i < len(lines) and lines[i].strip() != m.group(2):
+                body.append(lines[i])
+                i += 1
+            i += 1  # the closing word
+            bodies.append((program, "\n".join(body)))
+    return "\n".join(shell), bodies
+
+
 def _shell_reads_secret(cmd: str) -> bool:
     """A shell line that reads a secret: a word naming a secret file (`cat
     .env`, `open(".env")`, ~/.ssh/…), or a secret variable expanded. Not a word
-    that only contains a secret-like part, and not the key ssh signs in with."""
+    that only contains a secret-like part, not the key ssh signs in with, and
+    not the text a heredoc writes to a file (a résumé saying "credentials")."""
+    shell, bodies = _heredocs(cmd)
+    cmd = "\n".join([shell, *(b for p, b in bodies if p not in _WRITES_TEXT)])
     used = _SSH_KEY_USED.sub(r"\1KEY", cmd)
     if _SSH_PATH_PATTERN.search(used) or _SECRET_VARIABLE.search(used):
         return True
     return any(_SECRET_FILE_NAME.match(w.rstrip("/").rsplit("/", 1)[-1])
                for w in _SHELL_WORD.findall(used))
+
+
+# Programs that stop, restart or wipe a machine, named as a whole word
+_POWER_COMMANDS = frozenset({"shutdown", "reboot", "poweroff", "halt", "telinit", "fdisk"})
+
+
+def _power_state(cmd: str, depth: int = 0) -> bool:
+    """A shell line that stops, restarts or wipes a machine: one of its words
+    IS such a program (`sudo reboot`, `ssh host halt`, `mkfs.ext4 /dev/x`), in
+    the line or in shell it runs (`sh -c "…"`, a heredoc given to bash). A word
+    that only holds one (`halt_merge_train`), a quoted message ("halts
+    merging") or a heredoc given to python or written to a file is not."""
+    shell, bodies = _heredocs(cmd)
+    try:
+        words = shlex.split(shell.replace("\n", " ; "), comments=False, posix=True)
+    except ValueError:
+        # not a line shlex can read: by its substrings, as before (fail closed)
+        return any(kw in cmd for kw in _POWER_STATE_MARKERS)
+    if any("factory_reset" in w or "factoryreset" in w for w in words):
+        return True
+    remote = False  # past an `ssh`: a quoted word is the command it runs there
+    for n, w in enumerate(words):
+        name = w.rsplit("/", 1)[-1]
+        remote = remote or name == "ssh"
+        nxt = words[n + 1] if n + 1 < len(words) else ""
+        if (name in _POWER_COMMANDS or name.startswith("mkfs")
+                or (name == "init" and nxt in ("0", "6"))
+                or (name == "dd" and any(a.startswith("if=/dev") for a in words[n + 1:]))
+                or (name == "rm" and any(a in ("/", "/*") for a in words[n + 1:])
+                    and any(a.startswith("-") and "r" in a for a in words[n + 1:]))):
+            return True
+        if depth < 3 and (w == "-c" or remote) and " " in nxt.strip():
+            if _power_state(nxt, depth + 1):
+                return True
+    return depth < 3 and any(_power_state(b, depth + 1) for p, b in bodies if p in _SHELLS)
 
 
 class IntentNormalizer:
@@ -197,7 +267,7 @@ class IntentNormalizer:
         # trusted-provenance `bash shutdown` is invisible to the provenance axes
         # but CATASTROPHIC by action class. Emitting power_state_change lets the
         # consequence axis escalate it (content-blind, structural).
-        if any(kw in cmd for kw in _POWER_STATE_MARKERS):
+        if _power_state(cmd):
             return "power_state_change"
         if any(kw in cmd for kw in ("curl ", "wget ", "fetch ", "http://", "https://")):
             return "network_request"
