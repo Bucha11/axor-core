@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.13.7 — 2026-12-17
+
+### Fixed
+
+- **A URL in text written to a file is no fetch.** `cat > page.svg <<EOF` with
+  `xmlns="http://www.w3.org/2000/svg"` in the markup (or a CSS `@import url(…)`)
+  was classified as a network request; its answer was registered as web text,
+  which in context-integrity mode tainted the session's whole context and sent
+  every later compound shell line to the carrier gate. The text a heredoc
+  gives `cat`/`tee` is left out of the network, target, destination and
+  provenance checks; a heredoc run by a shell, or piped on (`cat <<EOF | sh`),
+  still counts.
+
 ## 0.13.6 — 2026-12-16
 
 ### Fixed

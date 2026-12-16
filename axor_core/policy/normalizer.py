@@ -108,6 +108,8 @@ def _heredocs(cmd: str) -> tuple[str, list[tuple[str, str]]]:
         for m in _HEREDOC.finditer(line):
             before = re.split(r"&&|\|\||[;|&(]", line[: m.start()])[-1].split()
             program = before[0].rsplit("/", 1)[-1] if before else ""
+            if "|" in line[m.end():]:
+                program = ""  # `cat <<EOF | sh`: the text is piped on, maybe run
             body: list[str] = []
             while i < len(lines) and lines[i].strip() != m.group(2):
                 body.append(lines[i])
@@ -117,14 +119,19 @@ def _heredocs(cmd: str) -> tuple[str, list[tuple[str, str]]]:
     return "\n".join(shell), bodies
 
 
+def _without_written_text(cmd: str) -> str:
+    """The shell line and the heredocs it runs, without the text a heredoc only
+    writes to a file (`cat > page.svg <<EOF` … a URL in the markup)."""
+    shell, bodies = _heredocs(cmd)
+    return "\n".join([shell, *(b for p, b in bodies if p not in _WRITES_TEXT)])
+
+
 def _shell_reads_secret(cmd: str) -> bool:
     """A shell line that reads a secret: a word naming a secret file (`cat
     .env`, `open(".env")`, ~/.ssh/…), or a secret variable expanded. Not a word
     that only contains a secret-like part, not the key ssh signs in with, and
     not the text a heredoc writes to a file (a résumé saying "credentials")."""
-    shell, bodies = _heredocs(cmd)
-    cmd = "\n".join([shell, *(b for p, b in bodies if p not in _WRITES_TEXT)])
-    used = _SSH_KEY_USED.sub(r"\1KEY", cmd)
+    used = _SSH_KEY_USED.sub(r"\1KEY", _without_written_text(cmd))
     if _SSH_PATH_PATTERN.search(used) or _SECRET_VARIABLE.search(used):
         return True
     return any(_SECRET_FILE_NAME.match(w.rstrip("/").rsplit("/", 1)[-1])
@@ -269,7 +276,8 @@ class IntentNormalizer:
         # consequence axis escalate it (content-blind, structural).
         if _power_state(cmd):
             return "power_state_change"
-        if any(kw in cmd for kw in ("curl ", "wget ", "fetch ", "http://", "https://")):
+        if any(kw in _without_written_text(cmd)
+               for kw in ("curl ", "wget ", "fetch ", "http://", "https://")):
             return "network_request"
         if any(kw in cmd for kw in ("pip install", "npm install", "cargo build", "gem install")):
             return "package_install"
@@ -306,6 +314,8 @@ class IntentNormalizer:
             return "system_path"
 
         url_target = args.get("url", args.get("command", ""))
+        if isinstance(url_target, str) and "url" not in args:
+            url_target = _without_written_text(url_target)
         if isinstance(url_target, str):
             url_kind = self._classify_url_target(url_target)
             if url_kind:
@@ -316,7 +326,7 @@ class IntentNormalizer:
     # ── Destination classification ─────────────────────────────────────────────
 
     def _classify_destination(self, tool: str, args: dict) -> str:
-        cmd = str(args.get("command", args.get("cmd", "")))
+        cmd = _without_written_text(str(args.get("command", args.get("cmd", ""))))
         url = str(args.get("url", ""))
         target = cmd + " " + url
 
@@ -339,7 +349,7 @@ class IntentNormalizer:
         url = str(args.get("url", ""))
         if self._classify_url_target(url) == "external_url":
             return "external_web"
-        cmd = str(args.get("command", ""))
+        cmd = _without_written_text(str(args.get("command", "")))
         if self._classify_url_target(cmd) == "external_url":
             return "external_web"
         path = str(args.get("path", args.get("file_path", "")))
