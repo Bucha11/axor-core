@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.13.6 — 2026-12-16
+
+### Fixed
+
+- **What a write answers is not outside text.** A write or edit of a file
+  outside the workdir registered its answer as an untrusted file read; in
+  context-integrity mode that tainted the session's whole context, and every
+  later compound shell line hit the carrier gate. A write to a secret file
+  still marks its answer sensitive.
+- **A word is not a power-off.** `halt`, `shutdown`, `reboot` … were matched as
+  substrings anywhere in a shell line, so a commit message ("halts merging") or
+  code given to python (`halt_merge_train`) made the call CATASTROPHIC. They are
+  now matched as words the line runs, in `sh -c "…"`, over `ssh` and in a
+  heredoc given to a shell; a line shlex cannot read is matched as before.
+- **Text a heredoc writes to a file reads no secret.** `cat > f <<EOF` with
+  prose saying "credentials" or "Secrets Manager" counted as reading a secret
+  file and armed the confidentiality floor. A heredoc given to `cat` or `tee`
+  is data; one given to python or a shell is still read.
+
 ## 0.13.5 — 2026-12-16
 
 ### Fixed

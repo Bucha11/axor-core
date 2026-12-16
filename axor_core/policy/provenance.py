@@ -46,6 +46,12 @@ def output_root(
         or normalized.operation == "network_request"
     ):
         return CausalRoot.external_read(TaintSource.WEB)
+    secret = normalized.target_kind == "secret" or normalized.reads_secret_like_data
+    if normalized.operation == "file_write" and not secret:
+        # what a write answers is the agent's own text ("File created", the
+        # edited lines): nothing from outside, wherever the file is. Where it
+        # may write is the write's own gate, not its output's provenance.
+        return None
     if (
         normalized.target_kind in ("secret", "system_path")
         or normalized.reads_secret_like_data
