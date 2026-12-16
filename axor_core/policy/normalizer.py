@@ -354,8 +354,13 @@ class IntentNormalizer:
 
     def _classify_url_target(self, text: str) -> str | None:
         for url in _URL_PATTERN.findall(text):
-            parsed = urlparse(url)
-            kind = classify_host(parsed.hostname or "")
+            try:
+                host = urlparse(url).hostname or ""
+            except ValueError:
+                # not a URL urllib can read (`https://[^"]+` in a regex): its
+                # host is unknown, so it is treated as an outside one
+                return "external_url"
+            kind = classify_host(host)
             if kind is not None:
                 # classify_host covers loopback, RFC1918, link-local (cloud
                 # metadata) and reserved ranges across decimal/hex/octal IP forms.
