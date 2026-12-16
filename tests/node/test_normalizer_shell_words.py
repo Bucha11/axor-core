@@ -3,7 +3,11 @@ from __future__ import annotations
 
 import pytest
 
-from axor_core.policy.normalizer import _power_state, _shell_reads_secret
+from axor_core.contracts.intent import Intent, IntentKind
+from axor_core.policy.normalizer import (
+    IntentNormalizer, NormalizedIntent, _power_state, _shell_reads_secret,
+)
+from axor_core.policy.provenance import output_root
 
 
 @pytest.mark.parametrize("cmd", [
@@ -37,3 +41,32 @@ def test_a_secret_read_by_the_line_or_its_code_is_seen(cmd: str) -> None:
 def test_text_a_heredoc_writes_to_a_file_reads_no_secret() -> None:
     cmd = "cat > add.py <<'EOF'\np = 'handles credentials; AWS Secrets Manager'\nEOF"
     assert not _shell_reads_secret(cmd)
+
+
+def _bash(cmd: str) -> NormalizedIntent:
+    intent = Intent(kind=IntentKind.TOOL_CALL, node_id="n",
+                    payload={"tool": "bash", "args": {"command": cmd}})
+    return IntentNormalizer().normalize(intent)
+
+
+@pytest.mark.parametrize("cmd", [
+    "cat > favicon.svg <<EOF\n<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>\nEOF",
+    "cd site && tee page.css <<'EOF'\n@import url('https://fonts.example.com/a');\nEOF",
+])
+def test_a_url_in_text_a_heredoc_writes_to_a_file_is_no_fetch(cmd: str) -> None:
+    n = _bash(cmd)
+    assert n.operation != "network_request"
+    assert n.target_kind != "external_url"
+    assert output_root("bash", n, untrusted_sources=frozenset(),
+                       sensitive_sources=frozenset()) is None
+
+
+@pytest.mark.parametrize("cmd", [
+    "bash <<'EOF'\ncurl -s https://example.com/x\nEOF",
+    "cat <<'EOF' | sh\ncurl -s https://example.com/x\nEOF",
+    "cat > f.txt <<EOF\nhi\nEOF\ncurl -s https://example.com/x",
+])
+def test_a_fetch_the_line_or_its_shell_runs_is_still_one(cmd: str) -> None:
+    n = _bash(cmd)
+    assert n.operation == "network_request"
+    assert n.target_kind == "external_url"
