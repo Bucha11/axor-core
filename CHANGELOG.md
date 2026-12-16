@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.13.5 — 2026-12-16
+
+### Fixed
+
+- **A URL urllib cannot read no longer crashes the normalizer.** A shell line
+  holding a regex such as `https://[^"]+` raised `ValueError: Invalid IPv6 URL`
+  from `normalize`; a host that wraps the governor and lets a failed check
+  through then let the call go unchecked. Such a URL's host is unknown, so it
+  is now classified as an external one.
+
 ## 0.13.4 — 2026-12-15
 
 ### Added
