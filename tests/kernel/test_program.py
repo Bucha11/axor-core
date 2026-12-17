@@ -133,3 +133,13 @@ def test_pg3_a_program_owner_of_no_particular_program_sets_none() -> None:
     assert isinstance(pg.program_from(signed, ko.Refusal("no")), pg.Refusal)
     assert isinstance(pg.program_from(None, _authority(o, signed, [o.admin, loose])),
                       pg.Refusal)
+
+
+def test_pg1_a_single_swarm_is_a_program_of_one_member_with_no_fallback() -> None:
+    one = body(workstreams={
+        "api": {"paths": ["server/**"], "gates": ["api"], "members": ["ada"]},
+        "ui": {"paths": ["web/**"], "gates": ["ui"], "members": ["ada"]}},
+        members={"ada": {"operator": "ada", "workstreams": ["api", "ui"], "gate": True}})
+    got = pg.parse_program(one)
+    assert isinstance(got, pg.Program), got
+    assert got.workstreams["api"].fallback_member == ""

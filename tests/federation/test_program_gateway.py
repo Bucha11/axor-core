@@ -293,3 +293,17 @@ def test_pg8_when_the_fallback_lapses_too_the_work_goes_back_to_its_member(setup
     later = NOW + 9 * HOUR + gw.program.members["ada"].lease_hours * HOUR + 1
     [back] = gw.expire(now=later, submit=_submit(gw, sent))
     assert (back.member, back.attempt) == ("bob", 3)
+
+
+def test_pg8_a_single_swarm_s_lapsed_leg_goes_back_to_it(setup) -> None:
+    o, _ = setup
+    body = program_body()
+    solo = _program(members={"bob": {**body["members"]["bob"], "workstreams": ["ui"]}},
+                    workstreams={"ui": {k: v for k, v in body["workstreams"]["ui"].items()
+                                        if k != "fallback_member"}})
+    gw = ProgramGateway(solo, PROGRAM_SK, o.context())
+    assert isinstance(_join(gw, o, _spec(o)), Admission)
+    sent: list = []
+    gw.assign("ui", now=NOW, submit=_submit(gw, sent))
+    [back] = gw.expire(now=NOW + 9 * HOUR, submit=_submit(gw, sent))
+    assert (back.member, back.attempt, back.status) == ("bob", 2, "live")

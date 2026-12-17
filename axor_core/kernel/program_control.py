@@ -2,7 +2,9 @@
 
 - **PG6.** A reviewer is picked program-wide, by hash over the live slots,
   preferring another member and then another family (five Codex swarms
-  reviewing only each other is monoculture). A review counts only when its
+  reviewing only each other is monoculture). A program of one member (a
+  single swarm) has nobody else: its reviewer is another slot of its own,
+  another lane and family first. A review counts only when its
   reviewer's swarm is a member's in the program, and, when the program says
   so, from another member or family.
 - **PG7.** The owner's commands are the closed narrowing set signed under
@@ -43,13 +45,18 @@ def pick_reviewer(program: Program, author: Slot, live: Sequence[Slot], key: str
         return (s.member == author.member, s.family == author.family, h)
     out = sorted((s for s in live if (s.member, s.slot) != (author.member, author.slot) and
                   _gives(program, author, s.member, s.family)), key=rank)
+    if not out and len(program.members) == 1 and not program.ceiling.cross_family_review \
+            and author in live:
+        return author        # one member, one lane: another run of it reviews
     return out[0] if out else None
 
 
 def _gives(program: Program, author: Slot, member: str, family: str) -> bool:
     c = program.ceiling
-    return not (c.cross_member_review and member == author.member) and \
-        not (c.cross_family_review and family == author.family)
+    # a family not known (a lane mixing runtimes) never gives another family
+    return not (c.cross_member_review and len(program.members) > 1
+                and member == author.member) and \
+        not (c.cross_family_review and (not family or family == author.family))
 
 
 def review_counts(program: Program, author: Slot, reviewer_swarm: str,

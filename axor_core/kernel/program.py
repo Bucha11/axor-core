@@ -234,14 +234,17 @@ def parse_program(body: Mapping) -> Program | Refusal:
                 interfaces=_paths(w.get("interfaces", []), f"workstream {wid} interfaces"),
                 gates=_names(w.get("gates", []), f"workstream {wid} gates"),
                 members=_names(w.get("members", []), f"workstream {wid} members"),
-                fallback_member=_name(w.get("fallback_member"), f"workstream {wid} fallback"))
+                fallback_member=_name(w["fallback_member"], f"workstream {wid} fallback")
+                if w.get("fallback_member") is not None else "")
             if not ws.paths or not ws.gates:
                 raise ValueError(f"workstream {wid} owns some paths and reaches some gates")
             if set(ws.gates) - gates:
                 raise ValueError(f"workstream {wid}: no gate {sorted(set(ws.gates) - gates)}")
             if not ws.members or set(ws.members) - set(members):
                 raise ValueError(f"workstream {wid}: its members are program members")
-            if ws.fallback_member not in members or ws.members == (ws.fallback_member,):
+            # a program of one member (a single swarm) has nobody to fall back to
+            if ws.fallback_member and (ws.fallback_member not in members
+                                       or ws.members == (ws.fallback_member,)):
                 raise ValueError(f"workstream {wid}: fallback_member is another program member")
             streams[wid] = ws
         for m in members.values():

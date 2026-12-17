@@ -210,9 +210,10 @@ class ProgramGateway:
     # ── PG8: legs ────────────────────────────────────────────────────────────
 
     def assign(self, workstream: str, *, now: float, submit: Submit,
-               member: str | None = None) -> Leg | JoinRefused:
+               member: str | None = None, previous: Mapping | None = None) -> Leg | JoinRefused:
         """Open a leg: the workstream to ``member`` (or the first of its
-        members admitted), as a task to the member's swarm."""
+        members admitted), as a task to the member's swarm. ``previous``: the
+        head that did not go in and why, so the next attempt starts from it."""
         ws = self.program.workstreams.get(workstream)
         if ws is None:
             return JoinRefused((f"no workstream {workstream}",))
@@ -224,7 +225,7 @@ class ProgramGateway:
                 member is not None and member not in (*ws.members, ws.fallback_member)):
             return JoinRefused((f"no admitted member may take {workstream}",))
         return self._open(ws, who, (held.attempt + 1) if held else 1, now, submit,
-                          held.history if held else [])
+                          held.history if held else [], previous)
 
     def renew(self, workstream: str, task: Assignment, *, now: float) -> bool:
         """The member answered for the leg's own ``task``, within its lease:
@@ -252,10 +253,14 @@ class ProgramGateway:
 
     def next_member(self, leg: Leg) -> str | None:
         """Who takes a fenced leg: its fallback, else back to one of its
-        members (after the fallback lapsed too), never the one that lapsed."""
+        members (after the fallback lapsed too); the one that lapsed only
+        when nobody else may take it."""
         ws = self.program.workstreams[leg.workstream]
-        return next((m for m in (ws.fallback_member, *ws.members)
-                     if m and m != leg.member and m in self.members), None)
+        other = next((m for m in (ws.fallback_member, *ws.members)
+                      if m and m != leg.member and m in self.members), None)
+        # no fallback declared (a single swarm): back to its own member, if still in
+        return other or (leg.member if not ws.fallback_member and leg.member in ws.members
+                         and leg.member in self.members else None)
 
     def _fallback_ready(self, leg: Leg) -> bool:
         return self.next_member(leg) is not None
@@ -294,7 +299,8 @@ class ProgramGateway:
         return got if isinstance(got, Leg) else leg
 
     def _open(self, ws: pg.Workstream, member: str, attempt: int, now: float,
-              submit: Submit, history: list) -> Leg | JoinRefused:
+              submit: Submit, history: list, previous: Mapping | None = None
+              ) -> Leg | JoinRefused:
         swarm = self.members[member].swarm
         lanes = self.gateway.entry_lanes(swarm)
         if not lanes:
@@ -302,7 +308,8 @@ class ProgramGateway:
         text = json.dumps({"program": self.program.id, "member": member, "workstream": ws.id,
                            "attempt": attempt, "paths": list(ws.paths),
                            "interfaces": list(ws.interfaces), "gates": list(ws.gates),
-                           "branch": f"{self.program.integration_branch}-{member}/{ws.id}"},
+                           "branch": f"{self.program.integration_branch}-{member}/{ws.id}",
+                           **({"previous": dict(previous)} if previous else {})},
                           sort_keys=True)
         task = submit(swarm, lanes[0], text)
         leg = Leg(ws.id, member, attempt, task,

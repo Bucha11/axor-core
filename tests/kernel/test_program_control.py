@@ -35,6 +35,19 @@ def test_pg6_a_codex_member_s_pr_is_reviewed_by_a_non_codex_slot_while_one_is_li
                             "pr-1") == LIVE[1]
 
 
+
+def test_pg6_a_program_of_one_member_is_reviewed_by_another_slot_of_its_own() -> None:
+    p = _program()
+    one = dataclasses.replace(p, members={"bob": p.members["bob"]})
+    build = pc.Slot("bob", "s:build", "codex")
+    review = pc.Slot("bob", "s:review", "claude-code")
+    mixed = pc.Slot("bob", "s:misc", "")
+    assert pc.pick_reviewer(one, build, [build, review], "h") == review
+    assert pc.pick_reviewer(one, build, [build], "h") == build     # one lane: another run
+    family = dataclasses.replace(one, ceiling=dataclasses.replace(
+        one.ceiling, cross_family_review=True))
+    assert pc.pick_reviewer(family, build, [build, mixed], "h") is None
+
 def test_pg6_a_review_counts_only_from_a_member_swarm_of_the_program() -> None:
     p = _program(cross_family_review=True)
     swarms = {"bob-swarm": "bob", "ada-swarm": "ada"}
