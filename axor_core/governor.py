@@ -106,6 +106,10 @@ GATE_OF_CATEGORY: dict[str, str] = {
     "positional_gate": "positional",
     "carrier_gate": "carrier",
     "message_gate": "message",
+    # a swarm's gateway refusing a peer's message, or a result for a fenced
+    # attempt (plans F2, F4): the message edge, across swarms
+    "federation_gateway": "message",
+    "orphan_result": "message",
     "budget": "budget",
     "degradation": "degradation",
     "capability": "capability",
