@@ -74,7 +74,7 @@ MAY_SIGN: dict[str, frozenset[str]] = {
     "operator": frozenset({"spec", "policy", "coding_policy", "route", "approval", "revert",
                            "command", "grant"}),
     "program_owner": frozenset({"program", "program_ceiling", "approval", "revert",
-                                "command", "lift"}),  # commands narrow; lift: PG7 breakers
+                                "command", "lift", "board_post"}),  # commands narrow; PG7, PG9
     "service:swarm": frozenset({"receipt", "card"}),
     "service:signer": frozenset({"spawn_order", "lease_order", "merge_order"}),
     "service:gate": frozenset({"gate_result"}),
