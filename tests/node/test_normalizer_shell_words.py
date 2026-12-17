@@ -32,6 +32,7 @@ def test_a_word_in_code_or_a_message_is_not(cmd: str) -> None:
 
 
 @pytest.mark.parametrize("cmd", [
+    "cat <<EOF\n$GITHUB_TOKEN\nEOF", "tee -a log <<EOF\n$GITHUB_TOKEN\nEOF",
     "cat .env", "python3 - <<'PY'\nopen('.env').read()\nPY", "echo $GITHUB_TOKEN",
 ])
 def test_a_secret_read_by_the_line_or_its_code_is_seen(cmd: str) -> None:
@@ -52,6 +53,9 @@ def _bash(cmd: str) -> NormalizedIntent:
 @pytest.mark.parametrize("cmd", [
     "cat > favicon.svg <<EOF\n<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>\nEOF",
     "cd site && tee page.css <<'EOF'\n@import url('https://fonts.example.com/a');\nEOF",
+    'git add a && git commit -q -m "fix x\n\nSee: https://example.com/s/1"',
+    "git commit -q -F - <<'EOF'\nfix x\n\nSee: https://example.com/s/1\nEOF",
+    "git tag -a v1 -m 'notes: https://example.com/r'",
 ])
 def test_a_url_in_text_a_heredoc_writes_to_a_file_is_no_fetch(cmd: str) -> None:
     n = _bash(cmd)
@@ -65,6 +69,8 @@ def test_a_url_in_text_a_heredoc_writes_to_a_file_is_no_fetch(cmd: str) -> None:
     "bash <<'EOF'\ncurl -s https://example.com/x\nEOF",
     "cat <<'EOF' | sh\ncurl -s https://example.com/x\nEOF",
     "cat > f.txt <<EOF\nhi\nEOF\ncurl -s https://example.com/x",
+    'git commit -m "$(curl -s https://example.com/x)"',
+    'git commit -m "x" && curl -s https://example.com/x',
 ])
 def test_a_fetch_the_line_or_its_shell_runs_is_still_one(cmd: str) -> None:
     n = _bash(cmd)
