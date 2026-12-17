@@ -250,9 +250,15 @@ class ProgramGateway:
                 out.append(self._fallback(leg, now, submit))
         return out
 
+    def next_member(self, leg: Leg) -> str | None:
+        """Who takes a fenced leg: its fallback, else back to one of its
+        members (after the fallback lapsed too), never the one that lapsed."""
+        ws = self.program.workstreams[leg.workstream]
+        return next((m for m in (ws.fallback_member, *ws.members)
+                     if m and m != leg.member and m in self.members), None)
+
     def _fallback_ready(self, leg: Leg) -> bool:
-        fb = self.program.workstreams[leg.workstream].fallback_member
-        return fb != leg.member and fb in self.members
+        return self.next_member(leg) is not None
 
     def finished(self, workstream: str, task: Assignment) -> bool:
         """The leg's member delivered (its result settled): True if ``task``
@@ -278,7 +284,7 @@ class ProgramGateway:
     def _fallback(self, leg: Leg, now: float, submit: Submit) -> Leg:
         if not self._fallback_ready(leg):
             return leg                       # waits: nobody to move it to
-        fb = self.program.workstreams[leg.workstream].fallback_member
+        fb = self.next_member(leg)
         try:
             got = self._open(self.program.workstreams[leg.workstream], fb, leg.attempt + 1,
                              now, submit, leg.history)
@@ -296,7 +302,7 @@ class ProgramGateway:
         text = json.dumps({"program": self.program.id, "member": member, "workstream": ws.id,
                            "attempt": attempt, "paths": list(ws.paths),
                            "interfaces": list(ws.interfaces), "gates": list(ws.gates),
-                           "branch": f"{self.program.integration_branch}/{member}/{ws.id}"},
+                           "branch": f"{self.program.integration_branch}-{member}/{ws.id}"},
                           sort_keys=True)
         task = submit(swarm, lanes[0], text)
         leg = Leg(ws.id, member, attempt, task,

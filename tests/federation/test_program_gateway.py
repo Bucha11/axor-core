@@ -205,7 +205,7 @@ def test_pg8_a_lid_closed_overnight_moves_nothing_a_lapsed_lease_moves_to_the_fa
     leg = gw.assign("ui", now=NOW, submit=_submit(gw, sent))
     assert isinstance(leg, Leg) and leg.member == "bob" and leg.attempt == 1
     assert sent[0][:2] == ("bob-swarm", "work")
-    assert sent[0][2]["branch"] == "program/auth/bob/ui"
+    assert sent[0][2]["branch"] == "program/auth-bob/ui"
     assert gw.expire(now=NOW + 6 * HOUR, submit=_submit(gw, sent)) == []
     [moved] = gw.expire(now=NOW + 9 * HOUR, submit=_submit(gw, sent))
     assert (moved.member, moved.attempt) == ("ada", 2)
@@ -281,3 +281,15 @@ def test_pg8_a_restarted_gateway_takes_its_members_and_live_legs_back(setup) -> 
     reply = MessageEnvelope(**{**reply.__dict__, "signature": signer.sign(reply.signed_payload()),
                                "algorithm": signer.algorithm})
     assert not isinstance(again.gateway.accept_reply(reply, now=NOW + 60), GateDecision)
+
+
+def test_pg8_when_the_fallback_lapses_too_the_work_goes_back_to_its_member(setup) -> None:
+    o, gw = setup
+    _both(o, gw)
+    sent: list = []
+    gw.assign("ui", now=NOW, submit=_submit(gw, sent))
+    [moved] = gw.expire(now=NOW + 9 * HOUR, submit=_submit(gw, sent))
+    assert (moved.member, moved.attempt) == ("ada", 2)
+    later = NOW + 9 * HOUR + gw.program.members["ada"].lease_hours * HOUR + 1
+    [back] = gw.expire(now=later, submit=_submit(gw, sent))
+    assert (back.member, back.attempt) == ("bob", 3)
