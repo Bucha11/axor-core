@@ -1,0 +1,179 @@
+"""A swarm's gateway (plan F2): deterministic, no model, the only place where
+traffic between swarms enters and leaves.
+
+- **Channels.** The gateway opens a channel to a peer from the card the peer
+  presented, as our spec's ``peers`` declares it (:func:`swarm_card.channel`).
+  Agents never open channels and never hold the key.
+- **Inbound tasks** arrive as envelopes addressed to ``<our swarm>/<lane>``. A
+  lane the spec does not list as receiving from that peer refuses them. A
+  taken task becomes an assignment in that lane, with the peer's ``task_id``
+  and our own attempt and epoch. Its text comes through the trust ladder
+  (:func:`ladder.receive_foreign`) at the channel's level, so the lane
+  registers it tainted: from an L0 peer it cannot reach an egress sink. A peer
+  declared with a key must sign its tasks with it; a channel stands only while
+  the card it was opened on is valid.
+- **Outbound requests** come from agents as ``send_message`` to
+  ``peer:<swarm>/<lane>``. The gateway refuses a peer the spec does not list,
+  a lane of ours the spec does not let send to it, a lane the peer's card does
+  not offer, and a peer with no open channel. A peer is an export destination:
+  a sensitive or tainted value does not leave (confidentiality floor, taint).
+  What passes leaves as an envelope the gateway signs.
+"""
+from __future__ import annotations
+
+import uuid
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
+from typing import Any
+
+from axor_core.contracts.assignment import Assignment
+from axor_core.contracts.degradation import DegradationLevel
+from axor_core.federation import ladder as ld
+from axor_core.federation import org as fo
+from axor_core.federation import swarm_card as sc
+from axor_core.federation.signing import Ed25519Signer
+from axor_core.kernel.messaging import EDGE_PEER, evaluate_message_send
+from axor_core.kernel.swarm import SwarmSpec
+from axor_core.node.messaging import MessageEnvelope
+from axor_core.policy.gates import GateDecision
+from axor_core.taint.causal_root import CausalRoot
+
+PEER_PREFIX = "peer:"
+
+
+@dataclass(frozen=True)
+class InboundTask:
+    """An outside task taken into an entry lane."""
+    peer: str
+    lane: str
+    assignment: Assignment
+    text: object
+    verdict: ld.InboundVerdict     # verdict.root is what the lane registers
+
+
+def _refused(reason: str) -> GateDecision:
+    return GateDecision(reason=f"gateway: {reason}", category="federation_gateway")
+
+
+class SwarmGateway:
+    def __init__(self, spec: SwarmSpec, private_hex: str, *, epoch: int = 1) -> None:
+        self._spec = spec
+        self._signer = Ed25519Signer(bytes.fromhex(private_hex))
+        self._epoch = epoch
+        self._channels: dict[str, ld.ChannelGrant] = {}
+        self._offers: dict[str, tuple[frozenset[str], frozenset[str]]] = {}
+        self._expires: dict[str, float] = {}
+        self._attempts: dict[tuple[str, str], int] = {}
+        self._seen: set[tuple[str, str]] = set()
+
+    def open(self, peer: str, signed_card: Any, *, now: float,
+             transport: str = "native") -> ld.ChannelGrant:
+        """Open (or re-open) the channel to ``peer`` on its card."""
+        grant = sc.channel(signed_card, peer, self._spec.peers, now=now, transport=transport)
+        if peer in self._spec.peers:
+            self._channels[peer] = grant
+            # a card that failed offers nothing: nothing can be sent on it
+            body = {} if "card_failed_l0" in grant.evidence else signed_card["body"]
+            self._expires[peer] = float(body.get("expires_at", 0))
+            entries, classes = body.get("entry_points"), body.get("classes")
+            self._offers[peer] = (
+                frozenset(entries) if isinstance(entries, Mapping) else frozenset(),
+                frozenset(c for c in classes if isinstance(c, str))
+                if isinstance(classes, list) else frozenset())
+        return grant
+
+    def close(self, peer: str) -> None:
+        self._channels.pop(peer, None)
+        self._offers.pop(peer, None)
+        self._expires.pop(peer, None)
+
+    def _open_at(self, peer: str, now: float) -> bool:
+        """A channel stands only while the card it was opened on is valid."""
+        return peer in self._channels and now < self._expires.get(peer, 0)
+
+    def channel(self, peer: str) -> ld.ChannelGrant | None:
+        return self._channels.get(peer)
+
+    def inbound(self, env: MessageEnvelope, *, now: float) -> InboundTask | GateDecision:
+        """An envelope from a peer: a task for one of our entry lanes."""
+        peer = env.from_node
+        declared = self._spec.peers.get(peer)
+        if declared is None:
+            return _refused(f"{peer!r} is not a peer of this swarm (undeclared = refused)")
+        swarm, _, lane = env.to_node.partition("/")
+        if swarm != self._spec.swarm or lane not in declared["receive_lanes"]:
+            return _refused(f"lane {env.to_node!r} takes no tasks from {peer!r}")
+        if env.assignment is None or not env.assignment.task_id:
+            return _refused("an inbound task names its task_id")
+        if declared["public_key"] and not self._signed_by(env, declared["public_key"]):
+            # a declared key is checked before anything is counted: a stranger
+            # writing the peer's name gets nothing, not even a burned msg_id
+            return _refused(f"message from {peer!r} is not signed by its declared key")
+        if (peer, env.msg_id) in self._seen:
+            return _refused(f"message {env.msg_id!r} from {peer!r} was already taken")
+        self._seen.add((peer, env.msg_id))
+        verdict = ld.receive_foreign(False, self._declaration(peer, now),
+                                     self._assertion(env))
+        key = (peer, env.assignment.task_id)
+        self._attempts[key] = self._attempts.get(key, 0) + 1
+        assignment = Assignment(task_id=f"{peer}:{env.assignment.task_id}",
+                                attempt=self._attempts[key], epoch=self._epoch,
+                                parent_id=f"{PEER_PREFIX}{peer}")
+        return InboundTask(peer, lane, assignment, env.value, verdict)
+
+    def outbound(self, from_lane: str, to: str, value: object, root: CausalRoot, *,
+                 now: float,
+                 sender_level: DegradationLevel = DegradationLevel.NORMAL,
+                 message_class: str = "default") -> MessageEnvelope | GateDecision:
+        """An agent's ``send_message`` to ``peer:<swarm>/<lane>``."""
+        peer, _, lane = to.removeprefix(PEER_PREFIX).partition("/")
+        declared = self._spec.peers.get(peer)
+        if not to.startswith(PEER_PREFIX) or declared is None:
+            return _refused(f"{to!r} is not a peer of this swarm")
+        if from_lane not in declared["send_lanes"]:
+            return _refused(f"lane {from_lane!r} may not send to {peer!r}")
+        if not self._open_at(peer, now):
+            return _refused(f"no channel to {peer!r} (none opened, or its card expired)")
+        lanes, classes = self._offers[peer]
+        if lane not in lanes:
+            return _refused(f"{peer!r} offers no entry lane {lane!r}")
+        if message_class not in classes:
+            return _refused(f"{peer!r} takes no message class {message_class!r}")
+        gate = evaluate_message_send(sender_level, root, EDGE_PEER, peer_declared=True)
+        if gate is not None:
+            return gate
+        if root.sensitive:
+            return _refused("a sensitive value does not leave for a peer (confidentiality floor)")
+        if root.is_tainted:
+            return _refused("a tainted value does not leave for a peer")
+        env = MessageEnvelope(
+            msg_id=f"msg_{uuid.uuid4().hex[:12]}", from_node=self._spec.swarm,
+            to_node=f"{peer}/{lane}", edge_kind=EDGE_PEER, value=value, root=root,
+            assignment=Assignment(task_id=f"t_{uuid.uuid4().hex[:12]}", attempt=1,
+                                  epoch=self._epoch, parent_id=self._spec.swarm),
+            message_class=message_class)
+        return replace(env, signature=self._signer.sign(env.signed_payload()),
+                       algorithm=self._signer.algorithm)
+
+    def _declaration(self, peer: str, now: float) -> ld.PeerDeclaration:
+        """The declared peer, at no more than its channel's level now: with no
+        open channel, or a card that failed, it is L0."""
+        decl = sc.declaration(peer, self._spec.peers[peer])
+        grant = self._channels.get(peer) if self._open_at(peer, now) else None
+        level = grant.level if grant is not None else ld.L0
+        return replace(decl, level=level,
+                       governance_attested=grant is not None and grant.attested_at(now))
+
+    @staticmethod
+    def _signed_by(env: MessageEnvelope, key: str) -> bool:
+        return bool(env.signature) and fo.verify(key, env.signed_payload(), env.signature.hex())
+
+    @staticmethod
+    def _assertion(env: MessageEnvelope) -> ld.LabelAssertion | None:
+        if not env.signature:
+            return None
+        return ld.LabelAssertion(
+            peer_id=env.from_node, message_class=env.message_class,
+            sources=tuple(sorted(s.value for s in env.root.sources)),
+            sensitive=env.root.sensitive, payload=env.signed_payload(),
+            signature=env.signature)
