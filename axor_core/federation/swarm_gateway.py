@@ -22,7 +22,7 @@ traffic between swarms enters and leaves.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -31,10 +31,15 @@ from axor_core.contracts.degradation import DegradationLevel
 from axor_core.contracts.trace import OrphanResultEvent, TraceEventKind
 from axor_core.federation import ladder as ld
 from axor_core.federation import org as fo
+from axor_core.federation import org_peer as op
 from axor_core.federation import swarm_card as sc
 from axor_core.federation.signing import Ed25519Signer
 from axor_core.kernel.assignment import FENCED, SETTLED
-from axor_core.kernel.messaging import EDGE_PEER, evaluate_message_send
+from axor_core.kernel.messaging import (
+    EDGE_PEER,
+    evaluate_message_send,
+    fold_carried_root,
+)
 from axor_core.kernel.swarm import SwarmSpec
 from axor_core.node.assignment import AssignmentBook
 from axor_core.node.messaging import MessageEnvelope
@@ -61,8 +66,11 @@ def _refused(reason: str) -> GateDecision:
 
 
 class SwarmGateway:
-    def __init__(self, spec: SwarmSpec, private_hex: str, *, epoch: int = 1) -> None:
+    def __init__(self, spec: SwarmSpec, private_hex: str, *, epoch: int = 1,
+                 org: op.OrgContext | None = None) -> None:
         self._spec = spec
+        self._org = org
+        self._standing: dict[str, str] = {}   # F8: peer -> intra | org_peer
         self._signer = Ed25519Signer(bytes.fromhex(private_hex))
         self._epoch = epoch
         self._channels: dict[str, ld.ChannelGrant] = {}
@@ -81,11 +89,26 @@ class SwarmGateway:
     def swarm(self) -> str:
         return self._spec.swarm
 
-    def open(self, peer: str, signed_card: Any, *, now: float,
-             transport: str = "native") -> ld.ChannelGrant:
-        """Open (or re-open) the channel to ``peer`` on its card."""
+    def open(self, peer: str, signed_card: Any, *, now: float, transport: str = "native",
+             chain: Sequence[Mapping] | None = None) -> ld.ChannelGrant:
+        """Open (or re-open) the channel to ``peer`` on its card. With our
+        org (F8) and the peer's certificate ``chain``, a peer of our org is
+        intra or an attested L2 org peer whatever level the spec declared."""
         grant = sc.channel(signed_card, peer, self._spec.peers, now=now, transport=transport)
+        self._standing.pop(peer, None)
         if peer in self._spec.peers:
+            key = self._spec.peers[peer]["public_key"]
+            if (self._org is not None and chain is not None and key
+                    and transport == "native" and "card_failed_l0" not in grant.evidence):
+                got = op.standing(self._org, chain, key, int(now))
+                if isinstance(got, str):
+                    self._standing[peer] = got
+                    att = signed_card["body"].get("attestation")
+                    att = att if isinstance(att, Mapping) else {}
+                    grant = replace(grant, level=ld.L2, governance_attested=True,
+                                    config_hash=str(att.get("config_hash", "")),
+                                    attested_until=int(signed_card["body"]["expires_at"]),
+                                    evidence=grant.evidence + (f"org_{got}",))
             self._channels[peer] = grant
             # a card that failed offers nothing: nothing can be sent on it
             body = {} if "card_failed_l0" in grant.evidence else signed_card["body"]
@@ -101,6 +124,10 @@ class SwarmGateway:
         self._channels.pop(peer, None)
         self._offers.pop(peer, None)
         self._expires.pop(peer, None)
+        self._standing.pop(peer, None)
+
+    def standing(self, peer: str) -> str | None:
+        return self._standing.get(peer)
 
     def _open_at(self, peer: str, now: float) -> bool:
         """A channel stands only while the card it was opened on is valid."""
@@ -127,8 +154,7 @@ class SwarmGateway:
         if (peer, env.msg_id) in self._seen:
             return _refused(f"message {env.msg_id!r} from {peer!r} was already taken")
         self._seen.add((peer, env.msg_id))
-        verdict = ld.receive_foreign(False, self._declaration(peer, now),
-                                     self._assertion(env))
+        verdict = self._receive(peer, env, now)
         key = (peer, env.assignment.task_id)
         self._attempts[key] = self._attempts.get(key, 0) + 1
         assignment = Assignment(task_id=f"{peer}:{env.assignment.task_id}",
@@ -161,7 +187,8 @@ class SwarmGateway:
             return gate
         if root.sensitive:
             return _refused("a sensitive value does not leave for a peer (confidentiality floor)")
-        if root.is_tainted:
+        if root.is_tainted and self._standing.get(peer) != op.INTRA:
+            # within one operator's federation labels are data: taint rides along
             return _refused("a tainted value does not leave for a peer")
         if task_id is not None:
             if self._sent.get(task_id) != peer:
@@ -237,12 +264,20 @@ class SwarmGateway:
                                 category="orphan_result")
         if a != state.assignment:
             return _refused(f"a reply names an attempt of {a.task_id!r} we did not send")
-        verdict = ld.receive_foreign(False, self._declaration(peer, now), self._assertion(env))
-        return env.value, verdict
+        return env.value, self._receive(peer, env, now)
 
     def _sign(self, env: MessageEnvelope) -> MessageEnvelope:
         return replace(env, signature=self._signer.sign(env.signed_payload()),
                        algorithm=self._signer.algorithm)
+
+    def _receive(self, peer: str, env: MessageEnvelope, now: float) -> ld.InboundVerdict:
+        """The value's root here: carried as is from an intra peer whose
+        channel stands (labels are data), through the ladder otherwise."""
+        if self._standing.get(peer) == op.INTRA and self._open_at(peer, now) \
+                and self._signed_by(env, self._spec.peers[peer]["public_key"]):
+            root = fold_carried_root(env.root)
+            return ld.InboundVerdict(root, root, op.INTRA, False, ("intra_labels_are_data",))
+        return ld.receive_foreign(False, self._declaration(peer, now), self._assertion(env))
 
     def _declaration(self, peer: str, now: float) -> ld.PeerDeclaration:
         """The declared peer, at no more than its channel's level now: with no
