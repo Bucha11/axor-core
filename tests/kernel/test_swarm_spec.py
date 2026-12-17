@@ -154,3 +154,37 @@ def test_h1_scale_down_by_variant_leaves_the_others() -> None:
     down = sw.apply_command(eff, _cmd("scale_down", {"lane": "answers"},
                                       {"replicas": {"gpt": 1}}))
     assert down.lanes["answers"].replicas == {"claude": 4, "gpt": 1, "qwen": 3}
+
+
+
+def test_o2_the_org_ceiling_narrows_a_swarm_and_never_widens_it() -> None:
+    ceiling = sw.parse_ceiling({"max_replicas_per_lane": 5, "max_replicas_total": 6,
+                                "usd_per_hour": 10, "providers": ["anthropic", "openrouter"]})
+    assert isinstance(ceiling, sw.Ceiling)
+    eff = sw.effective(sw.parse_spec({**MIX, "lanes": {
+        "a": {"replicas": {"claude": 4, "gpt": 3, "qwen": 3}},
+        "b": {"replicas": {"claude": 4}}}}, 1))
+    got = sw.cap(eff, ceiling)
+    assert got.lanes["a"].replicas == {"claude": 4, "gpt": 0, "qwen": 1}  # openai not allowed
+    assert got.lanes["b"].replicas == {"claude": 1}                          # 6 in all
+    assert got.usd_per_hour == 10 and any("openai" in c for c in got.capped)
+    assert eff.lanes["a"].replicas["gpt"] == 3                              # its input stands
+    loose = sw.parse_ceiling({"max_replicas_per_lane": 1000, "usd_per_hour": 999})
+    assert sw.cap(eff, loose).lanes == eff.lanes and sw.cap(eff, loose).usd_per_hour == 20
+    # a spec with no variants runs nothing under a ceiling that names providers
+    plain = sw.cap(sw.effective(sw.parse_spec(SPEC, 1)), ceiling)
+    assert all(n == 0 for st in plain.lanes.values() for n in st.replicas.values())
+
+
+def test_o2_a_command_signed_against_the_spec_still_applies_under_the_ceiling() -> None:
+    ceiling = sw.parse_ceiling({"max_replicas_per_lane": 10})
+    eff = _eff()                                         # answers: claude 40, gpt 30
+    down = sw.apply_command(eff, _cmd("scale_down", {"lane": "answers"},
+                                      {"replicas": {"claude": 20}}))
+    assert sw.cap(down, ceiling).lanes["answers"].replicas == {"claude": 10, "gpt": 0}
+
+
+@pytest.mark.parametrize("bad", [{"max_replicas": 3}, {"usd_per_hour": -1},
+                                 {"runtimes": "claude-code"}, {"providers": ["Open AI"]}])
+def test_o2_a_ceiling_reads_strictly(bad) -> None:
+    assert isinstance(sw.parse_ceiling(bad), Refusal)

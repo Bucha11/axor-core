@@ -21,6 +21,13 @@ The commands are O3's closed set (``org.NARROWING_ACTIONS``).
   starts from its own word: it was signed by an operator, who is above any
   command's signer.
 
+**O2, the org ceiling.** An ``org_admin``-signed ``org_ceiling`` caps every
+swarm in the org: replicas per lane and in all, spend, and which runtimes,
+providers and account classes may run. It is applied last, on the machine,
+over the spec and its commands (:func:`cap`), so a command signed against the
+spec's own numbers still applies, and a lower ceiling narrows a running swarm
+at once instead of refusing it.
+
 **M4, selectors.** A selector matches the labels the controller wrote into an
 agent's spawn event, never what the agent says about itself.
 
@@ -110,6 +117,7 @@ class Effective:
     # (selector, signed at): recycles the attempts started before it, once
     recycle: list[tuple[dict[str, str], int]] = field(default_factory=list)
     applied: list[str] = field(default_factory=list)   # command doc ids, in order
+    capped: list[str] = field(default_factory=list)    # what the org ceiling took (O2)
 
 
 def _int(value: object, name: str, top: int) -> int:
@@ -233,6 +241,95 @@ def effective(spec: SwarmSpec) -> Effective:
         name: LaneState(replicas=dict(lane.replicas), open_prs=lane.open_prs,
                         open_prs_per_agent=lane.open_prs_per_agent)
         for name, lane in spec.lanes.items()})
+
+
+_CEILING_KEYS = frozenset({"max_replicas_per_lane", "max_replicas_total", "usd_per_hour",
+                           "usd_total", "runtimes", "providers", "account_classes"})
+
+
+@dataclass(frozen=True)
+class Ceiling:
+    """The org's caps on every swarm (O2); None is no cap."""
+    max_replicas_per_lane: int | None = None
+    max_replicas_total: int | None = None
+    usd_per_hour: float | None = None
+    usd_total: float | None = None
+    runtimes: frozenset[str] | None = None
+    providers: frozenset[str] | None = None
+    account_classes: frozenset[str] | None = None
+
+
+def parse_ceiling(body: Mapping) -> Ceiling | Refusal:
+    """A signed org ceiling's body. Unknown keys are refused, never guessed."""
+    try:
+        if not isinstance(body, Mapping):
+            raise TypeError("a ceiling is a map")
+        unknown = set(body) - _CEILING_KEYS
+        if unknown:
+            raise ValueError(f"unknown keys {sorted(unknown)}")
+        out: dict = {}
+        for key in ("max_replicas_per_lane", "max_replicas_total"):
+            if key in body:
+                out[key] = _int(body[key], key, MAX_REPLICAS * MAX_LANES)
+        for key in ("usd_per_hour", "usd_total"):
+            if key in body:
+                out[key] = _num(body[key], key)
+        for key in ("runtimes", "providers", "account_classes"):
+            if key in body:
+                names = body[key]
+                if not isinstance(names, list) or not all(
+                        isinstance(n, str) and _NAME.match(n) for n in names):
+                    raise ValueError(f"{key} is a list of names")
+                out[key] = frozenset(names)
+        return Ceiling(**out)
+    except (ValueError, TypeError) as exc:
+        return Refusal(f"not an org ceiling: {exc}")
+
+
+def cap(eff: Effective, ceiling: Ceiling | None) -> Effective:
+    """What is in force under the org ceiling: ``eff`` narrowed, never
+    widened, and ``capped`` saying what was taken. A variant the ceiling does
+    not allow runs no replicas; one the spec does not describe is not allowed
+    once the ceiling names runtimes, providers or account classes. Replicas
+    over a cap are taken lane by lane and variant by variant in name order,
+    so every machine takes the same ones."""
+    if ceiling is None:
+        return eff
+    out = dataclasses.replace(
+        eff, lanes={k: dataclasses.replace(v, replicas=dict(v.replicas))
+                    for k, v in eff.lanes.items()}, capped=[])
+    rules = (("runtime", ceiling.runtimes), ("provider", ceiling.providers),
+             ("account_class", ceiling.account_classes))
+    for name in sorted(out.lanes):
+        state = out.lanes[name]
+        for variant in sorted(state.replicas):
+            what = eff.spec.variants.get(variant, {})
+            for key, allowed in rules:
+                if allowed is not None and state.replicas[variant] and \
+                        what.get(key) not in allowed:
+                    out.capped.append(f"{name}/{variant}: {key} "
+                                      f"{what.get(key) or 'undeclared'} is not allowed")
+                    state.replicas[variant] = 0
+                    break
+    left = ceiling.max_replicas_total
+    for name in sorted(out.lanes):
+        state = out.lanes[name]
+        lane_left = ceiling.max_replicas_per_lane
+        for variant in sorted(state.replicas):
+            n = state.replicas[variant]
+            room = min(x for x in (n, lane_left, left) if x is not None)
+            if room < n:
+                out.capped.append(f"{name}/{variant}: {n} → {room} replicas")
+                state.replicas[variant] = room
+            lane_left = None if lane_left is None else lane_left - room
+            left = None if left is None else left - room
+    if ceiling.usd_per_hour is not None and out.usd_per_hour > ceiling.usd_per_hour:
+        out.capped.append(f"usd_per_hour {out.usd_per_hour:g} → {ceiling.usd_per_hour:g}")
+        out.usd_per_hour = ceiling.usd_per_hour
+    if ceiling.usd_total is not None and out.spec.usd_total > ceiling.usd_total:
+        out.capped.append(f"usd_total {out.spec.usd_total:g} → {ceiling.usd_total:g}")
+        out.spec = dataclasses.replace(out.spec, usd_total=ceiling.usd_total)
+    return out
 
 
 def matches(selector: Mapping[str, str], labels: Mapping[str, str]) -> bool:
