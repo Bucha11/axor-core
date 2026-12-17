@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.13.8 — 2026-12-17
+
+### Fixed
+
+- **A heredoc `cat` prints is read for secrets again.** Since 0.13.6 the text of
+  any heredoc given to `cat`/`tee` was left out of the secret check, so
+  `cat <<EOF` with `$GITHUB_TOKEN` in it (expanded and printed) read no
+  secret. Only text written to a file (`cat > f <<EOF`) is left out now.
+- **A URL in a commit's message is no fetch.** `git commit -m "…"` and
+  `git tag -m` with a link in the message (or `git commit -F - <<EOF`) were
+  classified as network requests and tainted the session's context; a
+  message that runs something (`-m "$(curl …)"`) still counts.
+
 ## 0.13.7 — 2026-12-17
 
 ### Fixed

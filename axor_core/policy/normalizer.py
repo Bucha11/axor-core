@@ -92,6 +92,14 @@ _HEREDOC = re.compile(r"<<-?\s*(['\"]?)([\w.-]+)\1")
 _SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
 # Commands a heredoc only gives text to write: its body is data, not code
 _WRITES_TEXT = frozenset({"cat", "tee"})
+# their output to a file (`cat > f <<EOF`): without one they print the text,
+# a $GH_TOKEN in it expanded
+_TO_FILE = re.compile(r"(?<![<>&\d])>{1,2}\s*[^\s&|;>]")
+_PRINTS = "prints:"
+# a commit's or a tag's message: text git keeps, a URL in it fetches nothing
+_GIT_MESSAGE = re.compile(
+    r"""(\bgit\b[^\n;&|]*?\s(?:commit|tag)\b[^\n;&|]*?\s(?:-m|--message)(?:=|\s+))"""
+    r"""("(?:[^"\\]|\\.)*"|'[^']*')""")
 
 
 def _heredocs(cmd: str) -> tuple[str, list[tuple[str, str]]]:
@@ -110,6 +118,8 @@ def _heredocs(cmd: str) -> tuple[str, list[tuple[str, str]]]:
             program = before[0].rsplit("/", 1)[-1] if before else ""
             if "|" in line[m.end():]:
                 program = ""  # `cat <<EOF | sh`: the text is piped on, maybe run
+            elif program in _WRITES_TEXT and not _TO_FILE.search(line):
+                program = _PRINTS + program  # printed here, not only written
             body: list[str] = []
             while i < len(lines) and lines[i].strip() != m.group(2):
                 body.append(lines[i])
@@ -121,7 +131,18 @@ def _heredocs(cmd: str) -> tuple[str, list[tuple[str, str]]]:
 
 def _without_written_text(cmd: str) -> str:
     """The shell line and the heredocs it runs, without the text a heredoc only
-    writes to a file (`cat > page.svg <<EOF` … a URL in the markup)."""
+    writes or prints (`cat > page.svg <<EOF` … a URL in the markup)."""
+    shell, bodies = _heredocs(cmd)
+    # a message that runs something (`-m "$(curl …)"`) stays
+    shell = _GIT_MESSAGE.sub(lambda m: m.group(0) if "$(" in m.group(2) or "`" in m.group(2)
+                             else m.group(1) + '""', shell)
+    return "\n".join([shell, *(b for p, b in bodies
+                               if p.removeprefix(_PRINTS) not in _WRITES_TEXT | {"git"})])
+
+
+def _without_text_to_files(cmd: str) -> str:
+    """The shell line and the heredocs it runs or prints, without the text a
+    heredoc writes to a file (`cat > add.py <<EOF`: nobody reads it here)."""
     shell, bodies = _heredocs(cmd)
     return "\n".join([shell, *(b for p, b in bodies if p not in _WRITES_TEXT)])
 
@@ -131,7 +152,7 @@ def _shell_reads_secret(cmd: str) -> bool:
     .env`, `open(".env")`, ~/.ssh/…), or a secret variable expanded. Not a word
     that only contains a secret-like part, not the key ssh signs in with, and
     not the text a heredoc writes to a file (a résumé saying "credentials")."""
-    used = _SSH_KEY_USED.sub(r"\1KEY", _without_written_text(cmd))
+    used = _SSH_KEY_USED.sub(r"\1KEY", _without_text_to_files(cmd))
     if _SSH_PATH_PATTERN.search(used) or _SECRET_VARIABLE.search(used):
         return True
     return any(_SECRET_FILE_NAME.match(w.rstrip("/").rsplit("/", 1)[-1])
