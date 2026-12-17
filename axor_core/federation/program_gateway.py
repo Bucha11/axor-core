@@ -127,8 +127,7 @@ class ProgramGateway:
             return JoinRefused((f"the swarm's certificate does not hold: {swarm_ns.reason}",))
         if swarm_ns != auth.namespace:
             return JoinRefused(("the swarm is not the spec's operator's",))
-        # the signed body carries the document's own keys beside the spec's
-        spec = sw.parse_spec({k: v for k, v in body.items() if k in sw._SPEC_KEYS}, seq)
+        spec = sw.parse_signed_spec(body, seq)
         if isinstance(spec, sw.Refusal):
             return JoinRefused((spec.reason,))
         digest = ko.digest(body)
@@ -153,7 +152,7 @@ class ProgramGateway:
         self.gateway.add_peer(spec.swarm, {
             "level": "L2", "public_key": key, "governance_attested": True,
             "discount_classes": [], "send_lanes": [PROGRAM_LANE],
-            "receive_lanes": [PROGRAM_LANE], "usd_per_hour": 0.0})
+            "receive_lanes": [PROGRAM_LANE]})
         self.gateway.open(spec.swarm, card, now=now, chain=chain)
         return admitted
 
@@ -174,7 +173,7 @@ class ProgramGateway:
 
     def snapshot(self) -> dict:
         """What a restart needs: the joins members were admitted on, and the legs."""
-        return {"program_seq": self.program.seq, "requests": dict(self.requests),
+        return {"requests": dict(self.requests),
                 "legs": [{"workstream": leg.workstream, "member": leg.member,
                           "attempt": leg.attempt, "task": leg.task.as_dict(),
                           "lease_until": leg.lease_until, "status": leg.status,
@@ -193,9 +192,7 @@ class ProgramGateway:
                 lost.append(str(member))
         for raw in state.get("legs") or []:
             try:
-                t = raw["task"]
-                task = Assignment(str(t["task_id"]), int(t["attempt"]), int(t["epoch"]),
-                                  str(t.get("parent_id", "")))
+                task = Assignment.from_dict(raw["task"])
                 leg = Leg(str(raw["workstream"]), str(raw["member"]), int(raw["attempt"]),
                           task, float(raw["lease_until"]), str(raw["status"]),
                           [tuple(h) for h in raw.get("history") or []])

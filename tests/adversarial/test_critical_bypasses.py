@@ -287,7 +287,7 @@ async def _drive_spawn(loop: IntentLoop, env, task: str) -> list[dict]:
 async def test_tainted_spawn_task_is_denied():
     spawned: list[str] = []
 
-    async def _spawn_cb(tool_use_id: str, task: str, context_hint: str) -> str:
+    async def _spawn_cb(tool_use_id: str, task: str, context_hint: str, **_kw) -> str:
         spawned.append(task)
         return "child done"
 
@@ -306,7 +306,7 @@ async def test_tainted_spawn_task_is_denied():
 async def test_clean_spawn_task_still_allowed():
     spawned: list[str] = []
 
-    async def _spawn_cb(tool_use_id: str, task: str, context_hint: str) -> str:
+    async def _spawn_cb(tool_use_id: str, task: str, context_hint: str, **_kw) -> str:
         spawned.append(task)
         return "child done"
 
@@ -340,7 +340,7 @@ async def _drive_args(loop: IntentLoop, env, args: dict) -> list[dict]:
 async def test_a_tainted_child_in_a_batch_is_denied_and_its_siblings_run():
     spawned: list[str] = []
 
-    async def _spawn_cb(tool_use_id: str, task: str, context_hint: str) -> str:
+    async def _spawn_cb(tool_use_id: str, task: str, context_hint: str, **_kw) -> str:
         spawned.append(task)
         return "child done"
 
@@ -365,7 +365,7 @@ async def test_naming_a_role_does_not_exempt_a_tainted_task():
 
     spawned: list[str] = []
 
-    async def _spawn_cb(tool_use_id, task, context_hint, role=None) -> str:
+    async def _spawn_cb(tool_use_id, task, context_hint, role=None, **_kw) -> str:
         spawned.append(task)
         return "child done"
 

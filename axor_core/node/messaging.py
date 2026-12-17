@@ -90,15 +90,10 @@ class MessageEnvelope:
             f"{self.msg_id}\x1f{self.from_node}\x1f{self.to_node}"
             f"\x1f{self.edge_kind}\x1f{vh}\x1f{src}\x1f{int(self.root.sensitive)}"
         )
-        # Appended only when set: an envelope with no assignment signs exactly
-        # the bytes it always did, so earlier signatures still verify.
         if self.assignment is not None:
             a = self.assignment
             base += f"\x1f{a.parent_id}\x1f{a.task_id}\x1f{a.attempt}\x1f{a.epoch}"
-        # the same rule: a default-class envelope signs the bytes it always did
-        if self.message_class != "default":
-            base += f"\x1fclass={self.message_class}"
-        return base.encode()
+        return (base + f"\x1fclass={self.message_class}").encode()
 
 
 def make_envelope(

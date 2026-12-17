@@ -122,14 +122,5 @@ class AssignmentBook:
         assignment, digest = entry
         return None if self.is_fenced(assignment) else digest
 
-    def binding_holds(self, task_id: str, acted_on_digest: str) -> bool:
-        from axor_core.kernel.acceptance import binding_holds
-
-        entry = self._accepted.get(task_id)
-        if entry is None:
-            return False
-        assignment, digest = entry
-        return binding_holds(digest, acted_on_digest, self.is_fenced(assignment))
-
     def is_fenced(self, assignment: Assignment) -> bool:
         return verdicts.is_fenced(self._tasks.get(assignment.task_id), assignment)

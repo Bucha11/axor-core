@@ -95,10 +95,6 @@ class Program:
     ceiling: ProgramCeiling
     workstreams: Mapping[str, Workstream]
     members: Mapping[str, Member]
-    # the program gateway's federation key and endpoint: members declare it as
-    # their peer (it sends them assignments, PG8)
-    gateway_key: str = ""
-    gateway_endpoint: str = ""
 
     @property
     def integration_branch(self) -> str:
@@ -259,9 +255,7 @@ def parse_program(body: Mapping) -> Program | Refusal:
                                      "do not")
         return Program(id=pid, seq=seq, feature=feature[:1000], repo=repo, route=route,
                        ceiling=_ceiling(body.get("ceiling", {})),
-                       workstreams=streams, members=members,
-                       gateway_key=str(gw.get("key") or ""),
-                       gateway_endpoint=str(gw.get("endpoint", ""))[:500])
+                       workstreams=streams, members=members)
     except (ValueError, TypeError, KeyError, AttributeError) as exc:
         return Refusal(f"not a program: {exc}")
 

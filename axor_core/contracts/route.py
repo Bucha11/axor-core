@@ -29,9 +29,10 @@ raised that way and no other.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any, Mapping
+from typing import Any
 
 PREDICATE_KINDS = ("tests_pass", "test_fails_at_base", "file_exists", "commit_on",
                    "tool_result_matches", "judge", "approved_by")
@@ -114,11 +115,12 @@ class Route:
         if not ids or len(set(ids)) != len(ids):
             raise ValueError("a route needs gates, each id once")
         seen: dict[str, Gate] = {}
+        anc: dict[str, set[str]] = {}    # each gate's ancestors
         for g in self.gates:   # in order: a gate names only gates before it
             for a in g.after:
                 if a not in seen:
                     raise ValueError(f"gate {g.id}: after {a!r}, which is not an earlier gate")
-            before = self.ancestors(g.id, seen)
+            before = anc[g.id] = set(g.after).union(*(anc[a] for a in g.after))
             here = {**seen, g.id: g}
             for gate, out in (r for p in g.world for r in p.refs()):
                 # its own outputs too: what the node reports, the predicate checks
@@ -133,7 +135,7 @@ class Route:
                              "and nothing else")
         if last.world[0].refs() or last.outputs:
             raise ValueError("the approval names its approver literally and binds nothing")
-        if self.ancestors(last.id) != set(ids) - {last.id}:
+        if anc[last.id] != set(ids) - {last.id}:
             raise ValueError("every gate comes before the approval")
         if any(p.kind == APPROVAL for g in self.gates[:-1] for p in g.world):
             raise ValueError("approved_by is the last gate's")
@@ -141,27 +143,10 @@ class Route:
     def gate(self, gate_id: str) -> Gate | None:
         return next((g for g in self.gates if g.id == gate_id), None)
 
-    def ancestors(self, gate_id: str, among: Mapping[str, Gate] | None = None) -> set[str]:
-        by_id = dict(among) if among is not None else {g.id: g for g in self.gates}
-        start = by_id.get(gate_id) or self.gate(gate_id)
-        out: set[str] = set()
-        todo = list(start.after) if start else []
-        while todo:
-            a = todo.pop()
-            if a not in out:
-                out.add(a)
-                todo.extend(by_id[a].after)
-        return out
-
     def body(self) -> dict:
         """The canonical form: what is signed and hashed."""
         return {"route_id": self.route_id, "version": self.version,
-                "gates": [_gate_body(g, context=True) for g in self.gates]}
-
-    def goals(self) -> dict:
-        """What the swarm sees: the route without its context questions."""
-        return {"route_id": self.route_id, "version": self.version,
-                "gates": [_gate_body(g, context=False) for g in self.gates]}
+                "gates": [_gate_body(g) for g in self.gates]}
 
     @classmethod
     def from_body(cls, body: Mapping) -> Route:
@@ -169,24 +154,25 @@ class Route:
         different bodies never come to one route."""
         try:
             body = _keys(body, _ROUTE_KEYS)
-            return cls(_s(body["route_id"]), _i(body["version"]), tuple(
-                Gate(id=_s(g["id"]),
-                     world=tuple(Predicate(_s(p["kind"]), _m(p.get("args", {})))
-                                 for p in _l(g["world"]) if _keys(p, _PRED_KEYS)),
-                     after=tuple(_s(a) for a in _l(g.get("after", []))),
-                     outputs=tuple(OutputSpec(_s(o["name"]), _s(o.get("kind", "path")))
-                                   for o in _l(g.get("outputs", [])) if _keys(o, _OUT_KEYS)),
-                     context=tuple(_s(q) for q in _l(g.get("context", []))),
+            return cls(_is(body["route_id"], str), _i(body["version"]), tuple(
+                Gate(id=_is(g["id"], str),
+                     world=tuple(Predicate(_is(p["kind"], str), _is(p.get("args", {}), Mapping))
+                                 for p in _is(g["world"], list) if _keys(p, _PRED_KEYS)),
+                     after=tuple(_is(a, str) for a in _is(g.get("after", []), list)),
+                     outputs=tuple(OutputSpec(_is(o["name"], str), _is(o.get("kind", "path"), str))
+                                   for o in _is(g.get("outputs", []), list)
+                                   if _keys(o, _OUT_KEYS)),
+                     context=tuple(_is(q, str) for q in _is(g.get("context", []), list)),
                      budget_calls=_i(g.get("budget_calls", 0)),
                      max_attempts=_i(g.get("max_attempts", 1)))
-                for g in _l(body["gates"]) if _keys(g, _GATE_KEYS)))
+                for g in _is(body["gates"], list) if _keys(g, _GATE_KEYS)))
         except (KeyError, TypeError, AttributeError) as exc:
             raise ValueError(f"not a route: {type(exc).__name__} {exc}") from None
 
 
-def _s(v: object) -> str:
-    if not isinstance(v, str):
-        raise TypeError(f"{v!r} is not a string")
+def _is(v: object, typ: type) -> Any:
+    if not isinstance(v, typ):
+        raise TypeError(f"{v!r} is not a {typ.__name__}")
     return v
 
 
@@ -215,23 +201,9 @@ _PRED_KEYS = frozenset({"kind", "args"})
 _OUT_KEYS = frozenset({"name", "kind"})
 
 
-def _l(v: object) -> list:
-    if not isinstance(v, list):
-        raise TypeError(f"{v!r} is not a list")
-    return v
-
-
-def _m(v: object) -> Mapping:
-    if not isinstance(v, Mapping):
-        raise TypeError(f"{v!r} is not a mapping")
-    return v
-
-
-def _gate_body(g: Gate, *, context: bool) -> dict:
-    body = {"id": g.id, "after": list(g.after),
+def _gate_body(g: Gate) -> dict:
+    return {"id": g.id, "after": list(g.after),
             "world": [{"kind": p.kind, "args": dict(p.args)} for p in g.world],
             "outputs": [{"name": o.name, "kind": o.kind} for o in g.outputs],
-            "budget_calls": g.budget_calls, "max_attempts": g.max_attempts}
-    if context:
-        body["context"] = list(g.context)
-    return body
+            "budget_calls": g.budget_calls, "max_attempts": g.max_attempts,
+            "context": list(g.context)}

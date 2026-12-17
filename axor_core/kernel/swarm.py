@@ -102,10 +102,7 @@ class LaneState:
     replicas: dict[str, int]
     open_prs: int
     open_prs_per_agent: int
-    paused: bool = False
-    draining: bool = False
-    stopped: bool = False
-    quarantined: bool = False
+    held: set[str] = field(default_factory=set)   # lane-wide pause, drain, stop, quarantine
 
 
 @dataclass
@@ -167,15 +164,14 @@ def _variants(raw: object) -> dict[str, dict[str, str]]:
 
 
 _PEER_SPEC_KEYS = frozenset({"level", "public_key", "governance_attested",
-                             "discount_classes", "send_lanes", "receive_lanes",
-                             "usd_per_hour"})
+                             "discount_classes", "send_lanes", "receive_lanes"})
 _HEX_KEY = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _peers(raw: object, lanes: Mapping[str, Lane]) -> dict[str, dict]:
     """The spec's ``peers`` (plan F1): per peer swarm its level, its
     federation key, the message classes the L2 discount applies to, the
-    lanes that may send to it and take tasks from it, its budget."""
+    lanes that may send to it and take tasks from it."""
     if raw is None:
         return {}
     if not isinstance(raw, Mapping) or len(raw) > MAX_LANES:
@@ -202,7 +198,6 @@ def _peers(raw: object, lanes: Mapping[str, Lane]) -> dict[str, dict]:
             if k != "discount_classes" and set(names) - set(lanes):
                 raise ValueError(f"peer {name}: no lane {sorted(set(names) - set(lanes))}")
             entry[k] = sorted(set(names))
-        entry["usd_per_hour"] = _num(p.get("usd_per_hour", 0), f"peer {name} usd_per_hour")
         out[str(name)] = entry
     return out
 
@@ -215,6 +210,16 @@ def _egress(raw: object) -> tuple[str, ...]:
             isinstance(h, str) and _HOST.fullmatch(h) for h in raw):
         raise ValueError("egress is a list of host names")
     return tuple(sorted(set(raw)))
+
+
+def parse_signed_spec(body: Mapping, seq: int | None = None) -> SwarmSpec | Refusal:
+    """A signed spec document's body: the document's own keys (kind, org,
+    doc_id, ...) beside the spec's are set aside; ``seq`` is the body's."""
+    try:
+        seq = int(body["seq"]) if seq is None else seq
+    except (KeyError, TypeError, ValueError):
+        return Refusal("a signed spec names its seq")
+    return parse_spec({k: v for k, v in body.items() if k in _SPEC_KEYS}, seq)
 
 
 def parse_spec(body: Mapping, seq: int) -> SwarmSpec | Refusal:
@@ -352,9 +357,7 @@ def cap(eff: Effective, ceiling: Ceiling | None) -> Effective:
     so every machine takes the same ones."""
     if ceiling is None:
         return eff
-    out = dataclasses.replace(
-        eff, lanes={k: dataclasses.replace(v, replicas=dict(v.replicas))
-                    for k, v in eff.lanes.items()}, capped=[])
+    out = dataclasses.replace(_copy(eff), capped=[])
     rules = (("runtime", ceiling.runtimes), ("provider", ceiling.providers),
              ("account_class", ceiling.account_classes))
     for name in sorted(out.lanes):
@@ -387,6 +390,12 @@ def cap(eff: Effective, ceiling: Ceiling | None) -> Effective:
         out.capped.append(f"usd_total {out.spec.usd_total:g} → {ceiling.usd_total:g}")
         out.spec = dataclasses.replace(out.spec, usd_total=ceiling.usd_total)
     return out
+
+
+def _copy(eff: Effective) -> Effective:
+    return dataclasses.replace(eff, lanes={
+        k: dataclasses.replace(v, replicas=dict(v.replicas), held=set(v.held))
+        for k, v in eff.lanes.items()})
 
 
 def matches(selector: Mapping[str, str], labels: Mapping[str, str]) -> bool:
@@ -428,10 +437,8 @@ def apply_command(eff: Effective, command: Mapping) -> Effective | Refusal:
         params = command.get("params") or {}
         if not isinstance(params, Mapping):
             raise TypeError("params is a map")
-        out = dataclasses.replace(
-            eff, lanes={k: dataclasses.replace(v, replicas=dict(v.replicas))
-                        for k, v in eff.lanes.items()},
-            held=list(eff.held), recycle=list(eff.recycle), applied=[*eff.applied, doc])
+        out = dataclasses.replace(_copy(eff), held=list(eff.held), recycle=list(eff.recycle),
+                                  applied=[*eff.applied, doc])
         lane = sel.get("lane")
         if lane is not None and lane not in out.lanes:
             raise ValueError(f"no lane {lane!r}")
@@ -476,10 +483,8 @@ def apply_command(eff: Effective, command: Mapping) -> Effective | Refusal:
             out.recycle.append((sel, int(command.get("issued_at") or 0)))
         else:                     # pause, drain, stop, quarantine
             if lane_wide:
-                flag = {"pause": "paused", "drain": "draining", "stop": "stopped",
-                        "quarantine": "quarantined"}[str(action)]
                 for state in lanes:
-                    setattr(state, flag, True)
+                    state.held.add(str(action))
             else:
                 out.held.append((str(action), sel))
         return out
@@ -492,9 +497,7 @@ def holds(eff: Effective, labels: Mapping[str, str]) -> set[str]:
     out = {a for a, sel in eff.held if matches(sel, labels)}
     state = eff.lanes.get(str(labels.get("lane", "")))
     if state is not None:
-        out |= {a for a, on in (("pause", state.paused), ("drain", state.draining),
-                                ("stop", state.stopped), ("quarantine", state.quarantined))
-                if on}
+        out |= state.held
     if eff.merge_halted:
         out.add("halt_merge_train")
     return out

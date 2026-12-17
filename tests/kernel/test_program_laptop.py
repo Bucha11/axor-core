@@ -50,5 +50,3 @@ def test_pg0_6_alice_s_seat_never_runs_bob_s_agents() -> None:
     assert "not bob's" in pl.seat_holds(auth, "bob").reason
 
 
-def test_pg0_capacity_is_seats_and_windows() -> None:
-    assert pl.capacity("Alice", 2, 0.4) == "Alice: 2 sessions, ~40% of the 5-hour window left"

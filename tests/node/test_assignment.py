@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-from typing import AsyncIterator
+from collections.abc import AsyncIterator
 
 import pytest
 
@@ -31,7 +31,6 @@ from axor_core.node.messaging import (
     make_envelope,
 )
 from axor_core.taint.engine import TaintEngine
-from axor_core.taint.fingerprint import content_fingerprint
 from tests.conftest import EchoExecutor
 
 CHILD_TEXT = "the child's answer, from attempt one"
@@ -194,18 +193,6 @@ def test_swapping_the_assignment_on_a_signed_envelope_is_rejected() -> None:
     with pytest.raises(MessageRejected):
         bus.send(swapped)
     bus.send(env)                                            # the original verifies
-
-
-def test_an_envelope_without_an_assignment_signs_the_bytes_it_always_did() -> None:
-    bus, eng, signer = _signed_bus("a", "b")
-    env = make_envelope(eng["a"], "a", "b", "lateral", "hello")
-    src = ",".join(sorted(s.value for s in env.root.sources))
-    before = (f"{env.msg_id}\x1fa\x1fb\x1flateral\x1f{content_fingerprint('hello')}"
-              f"\x1f{src}\x1f{int(env.root.sensitive)}").encode()
-    assert env.signed_payload() == before
-    # a signature made over the pre-assignment bytes still verifies on delivery
-    bus.send(dataclasses.replace(env, signature=signer.sign(before),
-                                 algorithm=signer.algorithm))
 
 
 # ── receiver: a fenced attempt's message is refused on arrival ────────────────

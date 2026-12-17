@@ -58,9 +58,7 @@ def envelope_from_dict(d: Any) -> MessageEnvelope:
             edge_kind=str(d["edge_kind"]), value=d["value"],
             root=CausalRoot(sources=frozenset(TaintSource(s) for s in d["root"]["sources"]),
                             sensitive=bool(d["root"]["sensitive"])),
-            assignment=None if a is None else Assignment(
-                task_id=str(a["task_id"]), attempt=int(a["attempt"]),
-                epoch=int(a["epoch"]), parent_id=str(a["parent_id"])),
+            assignment=None if a is None else Assignment.from_dict(a),
             message_class=str(d.get("message_class", "default")),
             signature=bytes.fromhex(str(d["signature"])), algorithm=str(d["algorithm"]))
     except (TypeError, KeyError, ValueError, OverflowError) as e:

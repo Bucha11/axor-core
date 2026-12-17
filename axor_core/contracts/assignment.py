@@ -7,6 +7,7 @@ can be told apart from the current one. A single node has none of these.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 
@@ -21,3 +22,8 @@ class Assignment:
     def as_dict(self) -> dict:
         return {"task_id": self.task_id, "attempt": self.attempt, "epoch": self.epoch,
                 "parent_id": self.parent_id}
+
+    @classmethod
+    def from_dict(cls, d: Mapping) -> Assignment:
+        return cls(task_id=str(d["task_id"]), attempt=int(d["attempt"]),
+                   epoch=int(d["epoch"]), parent_id=str(d.get("parent_id", "")))

@@ -38,11 +38,6 @@ class TraceEventKind(str, Enum):
     # Acceptance (plan G2): the parent's own check of a child's result.
     CHILD_ACCEPTED = "child_accepted"
     CHILD_REJECTED = "child_rejected"
-    # the checkpoint route (plan C1): pinned at the root spawn, revised only by
-    # the operator's signed version; a refused revision (a lead's proposal) is traced
-    ROUTE_PINNED = "route_pinned"
-    ROUTE_REVISED = "route_revised"
-    ROUTE_REFUSED = "route_refused"
 
     # context
     CONTEXT_COMPRESSED = "context_compressed"

@@ -1267,7 +1267,7 @@ class IntentLoop:
         # Protected paths (plan E2): no grant, lease or escalation lifts them.
         # Core sees a write tool's path argument; a shell command's writes are
         # parsed by the host (axor-wrap's sidecar), which knows the commands.
-        denied_writes = getattr(envelope.policy, "denied_write_paths", ()) or ()
+        denied_writes = envelope.policy.denied_write_paths
         if denied_writes and tool_name.lower() in _PATH_WRITE_TOOLS:
             from axor_core.security.paths import write_denied
 
@@ -1467,15 +1467,9 @@ class IntentLoop:
     async def _run_child(self, tool_use_id: str, args: dict) -> Any:
         task = args.get("task", "")
         context_hint = args.get("context_hint", "")
-        role = args.get("role")
-        # only passed when given, like role: a host callback that predates them
-        # never sees them
-        extra = {}
-        if role:
-            extra["role"] = role
-        if args.get("task_id"):
-            extra["task_id"] = str(args["task_id"])
-        return await self._spawn_callback(tool_use_id, task, context_hint, **extra)
+        task_id = str(args["task_id"]) if args.get("task_id") else None
+        return await self._spawn_callback(tool_use_id, task, context_hint,
+                                          role=args.get("role") or None, task_id=task_id)
 
     def _dispatch_message(self, payload: dict, envelope: ExecutionEnvelope
                           ) -> tuple[Any, bool]:
@@ -1988,10 +1982,9 @@ class IntentLoop:
 
     def _level_floor(self) -> "DegradationLevel | None":
         """The operator's level floor, read at every check (plan G7)."""
-        read = getattr(self._directives, "level_floor", None)
-        if read is None:
+        if self._directives is None:
             return None
-        value = read()
+        value = self._directives.level_floor()
         if value is None:
             return None
         return DegradationLevel(max(0, min(int(value), int(DegradationLevel.TERMINAL))))

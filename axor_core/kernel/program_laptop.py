@@ -67,12 +67,3 @@ def seat_holds(host: object, operator: str) -> ko.Refusal | None:
         return ko.Refusal(f"{host.signer} is not {operator}'s: their seat runs only "
                           "their agents")
     return None
-
-
-def capacity(member: str, sessions: int, window_left: float | None,
-             window_h: float = 5.0) -> str:
-    """A member's capacity in seats and windows, as the program view says it."""
-    out = f"{member}: {sessions} session{'s' if sessions != 1 else ''}"
-    if window_left is not None:
-        out += f", ~{round(window_left * 100)}% of the {window_h:g}-hour window left"
-    return out

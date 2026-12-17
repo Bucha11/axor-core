@@ -406,10 +406,6 @@ _KIND_ALLOWED_FIELDS: dict[TraceEventKind, set[str]] = {
         "child_node_id", "task_id", "attempt", "eval_ref", "artifact_digest",
         "observed_output_digest", "reason", "on_reject",
     },
-    TraceEventKind.ROUTE_PINNED: {"route_id", "version", "route_hash", "signer"},
-    TraceEventKind.ROUTE_REVISED: {"route_id", "version", "route_hash", "signer",
-                                   "previous_hash"},
-    TraceEventKind.ROUTE_REFUSED: {"route_id", "version", "reason", "proposed_by"},
     TraceEventKind.TOKENS_SPENT: {
         "input_tokens", "output_tokens", "tool_tokens",
         "context_tokens", "cumulative",

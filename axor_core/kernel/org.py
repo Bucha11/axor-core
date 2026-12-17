@@ -347,8 +347,11 @@ def _root_signed(cert: Mapping, root: RootState, verify: Verify) -> bool:
 
 def _walk(root: RootState, chain: Sequence[Mapping], now: int, crl: Mapping | None,
           verify: Verify, at_use: bool, signed_at: int):
-    """Down the chain from the root: (leaf role, leaf keys, scopes,
-    constraints, serials, owner namespace) or the refusal."""
+    """Down the chain from the root: the leaf's authority and keys, or the refusal."""
+    if not chain:
+        return Refusal("no certificate chain")
+    if len(chain) > MAX_DEPTH:
+        return Refusal("the chain is deeper than the root allows")
     issuer_role, issuer_keys, issuer_threshold = "root", root.keys, root.threshold
     issuer_scopes: tuple[str, ...] | None = None            # the root delegates anything
     issuer_constraints: Mapping[str, str] = {}
@@ -391,7 +394,11 @@ def _walk(root: RootState, chain: Sequence[Mapping], now: int, crl: Mapping | No
             return Refusal(f"certificate {serial}: its owner's name is not one name")
         issuer_role, issuer_keys, issuer_threshold = role, (b["subject"]["pubkey"],), 1
         issuer_scopes, issuer_constraints, issuer_serial = scopes, constraints, serial
-    return issuer_role, issuer_keys, issuer_scopes, issuer_constraints, serials, namespace
+    auth = Authority(org=root.org, signer=str(chain[-1]["body"]["subject"]["id"]),
+                     role=issuer_role, serial=serials[-1], scopes=issuer_scopes or (),
+                     constraints=dict(issuer_constraints), chain=tuple(serials),
+                     root_version=root.version, namespace=namespace)
+    return auth, issuer_keys
 
 
 def cert_valid(root: RootState, chain: Sequence[Mapping], now: int, crl: Mapping | None,
@@ -399,18 +406,8 @@ def cert_valid(root: RootState, chain: Sequence[Mapping], now: int, crl: Mapping
     """Whether the last certificate of ``chain`` holds now: the chain checked
     at use (every certificate in date, none on the CRL). Accepting a new one
     widens — the caller also asks :func:`revocation_fresh`."""
-    if not chain:
-        return Refusal("no certificate chain")
-    if len(chain) > MAX_DEPTH:
-        return Refusal("the chain is deeper than the root allows")
     walked = _walk(root, chain, now, crl, verify, True, now)
-    if isinstance(walked, Refusal):
-        return walked
-    role, _, scopes, constraints, serials, namespace = walked
-    leaf = chain[-1]["body"]
-    return Authority(org=root.org, signer=str(leaf["subject"]["id"]), role=role,
-                     serial=serials[-1], scopes=scopes or (), constraints=dict(constraints),
-                     chain=tuple(serials), root_version=root.version, namespace=namespace)
+    return walked if isinstance(walked, Refusal) else walked[0]
 
 
 def chain_valid(root: RootState, chain: Sequence[Mapping], statement: Mapping, now: int,
@@ -436,11 +433,7 @@ def chain_valid(root: RootState, chain: Sequence[Mapping], statement: Mapping, n
     kind = str(s.get("kind"))
     if s.get("org") != root.org:
         return Refusal("the statement is for another org")
-    if not chain:
-        return Refusal("no certificate chain")
-    if len(chain) > MAX_DEPTH:
-        return Refusal("the chain is deeper than the root allows")
-    if kind not in ("crl",) and any(s.get(k) is None for k in ("issued_at",)):
+    if kind != "crl" and s.get("issued_at") is None:
         return Refusal("the statement carries no issued_at")
     if kind not in ("crl", "freshness") and any(
             s.get(k) is None for k in ("doc_id", "seq", "not_after", "namespace")):
@@ -452,28 +445,24 @@ def chain_valid(root: RootState, chain: Sequence[Mapping], statement: Mapping, n
     walked = _walk(root, chain, now, crl, verify, at_use, signed_at)
     if isinstance(walked, Refusal):
         return walked
-    issuer_role, issuer_keys, issuer_scopes, issuer_constraints, serials, namespace = walked
-    leaf = chain[-1]["body"]
-    if kind not in MAY_SIGN.get(issuer_role, frozenset()) and not (
-            kind in SCOPED_KINDS and kind in (issuer_scopes or ())):
-        return Refusal(f"a {issuer_role} may not sign a {kind}")
-    if kind == "command" and issuer_role in NARROWING_ONLY and \
+    auth, keys = walked
+    if kind not in MAY_SIGN.get(auth.role, frozenset()) and not (
+            kind in SCOPED_KINDS and kind in auth.scopes):
+        return Refusal(f"a {auth.role} may not sign a {kind}")
+    if kind == "command" and auth.role in NARROWING_ONLY and \
             s.get("action") not in NARROWING_ACTIONS:
-        return Refusal(f"a {issuer_role} signs only commands that narrow")
-    if not _met(statement, issuer_keys, 1, verify):
+        return Refusal(f"a {auth.role} signs only commands that narrow")
+    if not _met(statement, keys, 1, verify):
         return Refusal("the statement is not signed by its certificate's key")
-    if kind != "crl" and not _within(str(s.get("namespace", "")), namespace):
-        return Refusal(f"the statement is outside its signer's namespace ({namespace})")
+    if kind != "crl" and not _within(str(s.get("namespace", "")), auth.namespace):
+        return Refusal(f"the statement is outside its signer's namespace ({auth.namespace})")
     scope = dict(s.get("scope") or {})
-    for k, v in issuer_constraints.items():
+    for k, v in auth.constraints.items():
         if k != "namespace" and scope.get(k) != v:
             return Refusal(f"the statement is outside its signer's constraints ({k})")
     if not as_signed and s.get("not_after") is not None and now > int(s["not_after"]):
         return Refusal("the statement has expired")
-    return Authority(org=root.org, signer=str(leaf["subject"]["id"]), role=issuer_role,
-                     serial=serials[-1], scopes=issuer_scopes or (),
-                     constraints=dict(issuer_constraints), chain=tuple(serials),
-                     root_version=root.version, namespace=namespace)
+    return auth
 
 
 # ── freshness: may this widen? ───────────────────────────────────────────────

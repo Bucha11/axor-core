@@ -80,15 +80,8 @@ class TaintEngine:
     Thread-safety: not thread-safe. Each session has its own instance.
     """
 
-    # declassifications already applied here, by (doc_id, seq, signer serial):
-    # each releases once — a replay would take another count off fragments
-    # it shares with values nobody declassified
-    _releases: "set[tuple] | None" = None
-
     def released_once(self, key: tuple) -> bool:
         """True the first time ``key`` is released in this engine."""
-        if self._releases is None:
-            self._releases = set()
         if key in self._releases:
             return False
         self._releases.add(key)
@@ -96,6 +89,10 @@ class TaintEngine:
 
     def __init__(self, node_id: str = "", integrity_default: str = "context",
                  integrity_origins: str = "any-trusted") -> None:
+        # declassifications already applied here, by (doc_id, seq, signer serial):
+        # each releases once — a replay would take another count off fragments
+        # it shares with values nobody declassified
+        self._releases: set[tuple] = set()
         if integrity_default not in INTEGRITY_DEFAULTS:
             raise ValueError(
                 f"unknown integrity_default {integrity_default!r}; expected one of "

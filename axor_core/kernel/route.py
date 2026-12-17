@@ -27,21 +27,15 @@ Statement bodies (beyond O1's common fields):
 """
 from __future__ import annotations
 
-import hashlib
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Mapping, Sequence
 
-from axor_core.contracts.route import APPROVAL, REF, Predicate, Route
-from axor_core.kernel.jcs import canonicalize
-from axor_core.kernel.org import Authority, Refusal
+from axor_core.contracts.route import APPROVAL, Route
+from axor_core.kernel.org import Authority, Refusal, _within, digest
 
 
 def route_hash(route: Route) -> str:
-    return "sha256:" + hashlib.sha256(canonicalize(route.body())).hexdigest()
-
-
-def _within(namespace: str, owner: str) -> bool:
-    return namespace == owner or namespace.startswith(owner + "/")
+    return digest(route.body())
 
 
 @dataclass(frozen=True)
@@ -107,25 +101,6 @@ def open_gates(route: Route, reached: Mapping[str, str]) -> list[str]:
     """The gates whose legs are open: every gate before them reached, they not."""
     return [g.id for g in route.gates
             if g.id not in reached and all(a in reached for a in g.after)]
-
-
-def bind(predicate: Predicate, bound: Mapping[str, str]) -> Predicate | Refusal:
-    """The predicate with every ``{gate.output}`` replaced by its bound value.
-    An unbound reference refuses: a later gate never matches a name pattern."""
-    missing: list[str] = []
-
-    def sub(m: object) -> str:
-        key = f"{m.group(1)}.{m.group(2)}"   # type: ignore[attr-defined]
-        if key not in bound:
-            missing.append(key)
-            return ""
-        return bound[key]
-
-    args = {k: REF.sub(sub, v) if isinstance(v, str) else v
-            for k, v in predicate.args.items()}
-    if missing:
-        return Refusal(f"{', '.join(sorted(set(missing)))} not bound")
-    return Predicate(predicate.kind, args)
 
 
 def accept_result(pinned: Pinned, reached: Mapping[str, str], record: Mapping,

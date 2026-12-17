@@ -103,11 +103,6 @@ def test_a_route_ends_in_a_human_approval_and_names_only_earlier_outputs() -> No
     assert Route.from_body(bugfix().body()).body() == bugfix().body()
 
 
-def test_context_questions_never_reach_the_swarm() -> None:
-    assert "which test reproduces it?" in str(bugfix().body())
-    assert "which test reproduces it?" not in str(bugfix().goals())
-
-
 def test_the_route_is_pinned_by_hash_from_the_operators_signed_version() -> None:
     run = Run()
     pinned = _pinned(run)
@@ -152,9 +147,6 @@ def test_a_later_gate_binds_only_what_an_earlier_gate_was_reached_with() -> None
     """Plan C1: gate 3 refers to {gate2.test}; gate 2 never reached, it never binds."""
     run = Run()
     pinned = _pinned(run)
-    green = pinned.route.gate("green")
-    assert isinstance(kr.bind(green.world[0], {}), ko.Refusal)
-    assert kr.bind(green.world[0], {"failing.test": "t::x"}).args == {"also": "t::x"}
     early = kr.accept_result(pinned, {}, *run.result(pinned, "green"))
     assert isinstance(early, ko.Refusal) and "not open" in early.reason
 

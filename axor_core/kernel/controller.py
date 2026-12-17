@@ -133,14 +133,15 @@ def reconcile(eff: Effective, slots: list[Slot], hosts: list[Host], now: float, 
     for lane_name in sorted(eff.lanes):
         state = eff.lanes[lane_name]
         for variant in sorted(state.replicas):
-            want = 0 if state.stopped else state.replicas[variant]
+            stopped = "stop" in state.held
+            want = 0 if stopped else state.replicas[variant]
             live = by_lane.get((lane_name, variant), [])
             # a lane that shrank (or stopped) fences its last slots first
             keep, extra = live[:want], live[want:]
             for s in extra:
                 out.events.append({"kind": "slot_fence", "slot": s.slot, "lane": lane_name,
                                    "attempt": s.attempt,
-                                   "reason": "stopped" if state.stopped else "scale_down"})
+                                   "reason": "stopped" if stopped else "scale_down"})
             for s in keep:
                 labels = _labels(spec, s.slot, lane_name, variant, s.host,
                                  s.attempt, s.cohort)
@@ -172,9 +173,9 @@ def reconcile(eff: Effective, slots: list[Slot], hosts: list[Host], now: float, 
                 else:
                     continue
                 # the slot's next attempt: not while it is paused or draining
-                if not (state.paused or state.draining or held & _NOT_RUNNING):
+                if not held & _NOT_RUNNING:
                     spawn(s.slot, lane_name, variant, s.attempt + 1, s.cohort)
-            if state.paused or state.draining or state.stopped:
+            if state.held & _NOT_RUNNING:
                 continue
             taken = {s.slot for s in live}
             n = 0

@@ -42,9 +42,3 @@ def schema_verdict(artifact: str, required: tuple[str, ...]) -> Verdict:
     if missing:
         return Verdict(False, f"missing required keys: {', '.join(missing)}")
     return Verdict(True, "all required keys present")
-
-
-def binding_holds(accepted_digest: str | None, acted_on_digest: str, fenced: bool) -> bool:
-    """A gate that requires acceptance acts only on the exact artifact that was
-    accepted, from an attempt that was not fenced."""
-    return bool(accepted_digest) and not fenced and accepted_digest == acted_on_digest

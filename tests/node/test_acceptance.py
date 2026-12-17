@@ -133,7 +133,7 @@ async def test_an_async_check_that_passes_accepts() -> None:
     assert [(s.task_id, s.attempt) for s in seen] == [("t1", 1)]
     assert seen[0].child_id == event.child_node_id
     assert event.artifact_digest == "git:abc123"
-    assert sess._assignments.binding_holds("t1", "git:abc123")
+    assert sess._assignments.accepted_digest("t1") == "git:abc123"
 
 
 @pytest.mark.asyncio
@@ -189,11 +189,9 @@ def test_a_gate_acts_only_on_the_accepted_digest_of_an_unfenced_attempt() -> Non
     a1 = book.begin("t1")
     book.returned(a1)
     book.accepted(a1, "sha256:aaa")
-    assert book.binding_holds("t1", "sha256:aaa")
-    assert not book.binding_holds("t1", "sha256:bbb")      # a different artifact
-    assert not book.binding_holds("t2", "sha256:aaa")      # nothing accepted
+    assert book.accepted_digest("t1") == "sha256:aaa"
+    assert book.accepted_digest("t2") is None              # nothing accepted
     book.begin("t1")                                       # attempt 2 replaces it
-    assert not book.binding_holds("t1", "sha256:aaa")
     assert book.accepted_digest("t1") is None
 
 
