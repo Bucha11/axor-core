@@ -153,3 +153,58 @@ def test_f3_a_reply_about_another_task_is_refused(pair) -> None:
     client._call = swap
     with pytest.raises(PeerRefused, match="another task"):
         client.result(first)
+
+
+def test_f4_1_a_result_after_our_cancel_is_an_orphan_and_settles_nothing(pair) -> None:
+    client, server, taken = pair
+    task = client.submit("work", "review", "review it", CausalRoot.constant())
+    client.cancel(task)
+    server._tasks[("ours", task.task_id)].status = "running"   # the peer ignored the cancel
+    server.finish(taken[0], "done anyway", taken[0].verdict.root)
+    with pytest.raises(PeerRefused, match="orphan"):
+        client.result(task)
+    gw = client._gw
+    assert gw.book.state(task.task_id).status == "fenced"
+    assert [e.kind.value for e in gw.trace] == ["assignment_fenced", "orphan_result"]
+
+
+def test_f4_our_stop_fences_every_task_we_wait_on(pair) -> None:
+    client, _, _ = pair
+    one = client.submit("work", "review", "one", CausalRoot.constant())
+    two = client.submit("work", "review", "two", CausalRoot.constant())
+    assert client._gw.stop() == 2
+    assert client._gw.book.is_fenced(one) and client._gw.book.is_fenced(two)
+
+
+def test_f4_2_the_fourth_attempt_at_a_task_on_a_peer_is_refused(pair) -> None:
+    client, _, taken = pair
+    task = client.submit("work", "review", "review it", CausalRoot.constant())
+    with pytest.raises(PeerRefused, match="still live"):
+        client.submit("work", "review", "again", CausalRoot.constant(), task_id=task.task_id)
+    for attempt in (2, 3):
+        client._gw.fence(task, "timeout")
+        task = client.submit("work", "review", "again", CausalRoot.constant(),
+                             task_id=task.task_id)
+        assert task.attempt == attempt
+    assert [t.assignment.attempt for t in taken] == [1, 2, 3]   # the peer counts too
+    client._gw.fence(task, "timeout")
+    with pytest.raises(PeerRefused, match="retry breaker"):
+        client.submit("work", "review", "again", CausalRoot.constant(), task_id=task.task_id)
+
+
+def test_f4_a_status_poll_after_cancel_is_refused_not_an_orphan(pair) -> None:
+    client, _, _ = pair
+    task = client.submit("work", "review", "review it", CausalRoot.constant())
+    client._gw.fence(task, "timeout")
+    with pytest.raises(PeerRefused, match="fenced"):
+        client.status(task)
+    assert [e.kind.value for e in client._gw.trace] == ["assignment_fenced"]
+
+
+def test_f4_a_task_with_its_result_is_not_sent_again(pair) -> None:
+    client, server, taken = pair
+    task = client.submit("work", "review", "review it", CausalRoot.constant())
+    server.finish(taken[0], "ok", CausalRoot.constant())
+    assert client.result(task) is not None
+    with pytest.raises(PeerRefused, match="already has its result"):
+        client.submit("work", "review", "again", CausalRoot.constant(), task_id=task.task_id)

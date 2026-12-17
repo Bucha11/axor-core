@@ -28,11 +28,12 @@ from typing import Any
 
 from axor_core.contracts.assignment import Assignment
 from axor_core.contracts.degradation import DegradationLevel
+from axor_core.contracts.trace import OrphanResultEvent, TraceEventKind
 from axor_core.federation import ladder as ld
 from axor_core.federation import org as fo
 from axor_core.federation import swarm_card as sc
 from axor_core.federation.signing import Ed25519Signer
-from axor_core.kernel.assignment import FENCED
+from axor_core.kernel.assignment import FENCED, SETTLED
 from axor_core.kernel.messaging import EDGE_PEER, evaluate_message_send
 from axor_core.kernel.swarm import SwarmSpec
 from axor_core.node.assignment import AssignmentBook
@@ -41,6 +42,7 @@ from axor_core.policy.gates import GateDecision
 from axor_core.taint.causal_root import CausalRoot
 
 PEER_PREFIX = "peer:"
+MAX_PEER_ATTEMPTS = 3     # L2r: attempts at one task on a peer with no result
 
 
 @dataclass(frozen=True)
@@ -72,6 +74,7 @@ class SwarmGateway:
         self.trace: list = []
         self.book = AssignmentBook()
         self._sent: dict[str, str] = {}      # our task id -> the peer it went to
+        self._tries: dict[str, int] = {}     # our task id -> attempts sent (L2r)
         self.book.bind(self.trace, spec.swarm)
 
     @property
@@ -136,8 +139,10 @@ class SwarmGateway:
     def outbound(self, from_lane: str, to: str, value: object, root: CausalRoot, *,
                  now: float,
                  sender_level: DegradationLevel = DegradationLevel.NORMAL,
-                 message_class: str = "default") -> MessageEnvelope | GateDecision:
-        """An agent's ``send_message`` to ``peer:<swarm>/<lane>``."""
+                 message_class: str = "default",
+                 task_id: str | None = None) -> MessageEnvelope | GateDecision:
+        """An agent's ``send_message`` to ``peer:<swarm>/<lane>``: a new task,
+        or with ``task_id`` the next attempt at one we sent before (F4)."""
         peer, _, lane = to.removeprefix(PEER_PREFIX).partition("/")
         declared = self._spec.peers.get(peer)
         if not to.startswith(PEER_PREFIX) or declared is None:
@@ -158,13 +163,34 @@ class SwarmGateway:
             return _refused("a sensitive value does not leave for a peer (confidentiality floor)")
         if root.is_tainted:
             return _refused("a tainted value does not leave for a peer")
+        if task_id is not None:
+            if self._sent.get(task_id) != peer:
+                return _refused(f"{task_id!r} is no task we sent to {peer!r}")
+            if self._tries[task_id] >= MAX_PEER_ATTEMPTS:
+                return _refused(f"retry breaker: {MAX_PEER_ATTEMPTS} attempts at "
+                                f"{task_id!r} on {peer!r} brought no result")
+            if self.book.state(task_id).status == SETTLED:
+                return _refused(f"{task_id!r} already has its result")
+            why = self.book.refusal(task_id)
+            if why is not None:
+                return _refused(why)
+        task_id = task_id or f"t_{uuid.uuid4().hex}"
         env = MessageEnvelope(
             msg_id=f"msg_{uuid.uuid4().hex[:12]}", from_node=self._spec.swarm,
             to_node=f"{peer}/{lane}", edge_kind=EDGE_PEER, value=value, root=root,
-            assignment=self.book.begin(f"t_{uuid.uuid4().hex}"),
-            message_class=message_class)
-        self._sent[env.assignment.task_id] = peer
+            assignment=self.book.begin(task_id), message_class=message_class)
+        self._sent[task_id] = peer
+        self._tries[task_id] = self._tries.get(task_id, 0) + 1
         return self._sign(env)
+
+    def fence(self, task: Assignment, reason: str) -> bool:
+        """End our side of a task sent to a peer (cancel, timeout): nothing the
+        peer sends for that attempt later settles it."""
+        return self.book.fence_attempt(task, reason)
+
+    def stop(self, reason: str = "our_stop") -> int:
+        """Our side stops: every task we sent and still wait on is fenced."""
+        return sum(self.book.fence(t, reason) for t in list(self._sent))
 
     def reply(self, task: InboundTask, value: object,
               root: CausalRoot) -> MessageEnvelope | GateDecision:
@@ -194,8 +220,21 @@ class SwarmGateway:
         state = self.book.state(a.task_id) if a is not None else None
         if a is None or state is None or self._sent.get(a.task_id) != peer:
             return _refused(f"a reply names no task we sent to {peer!r}")
-        if state.status == FENCED:
-            return _refused(f"task {a.task_id!r} was fenced on our side")
+        if a.attempt > state.attempt or a.epoch > state.epoch:
+            return _refused(f"a reply names an attempt of {a.task_id!r} we did not send")
+        if state.status == FENCED or self.book.is_fenced(a):
+            # a late reply settles nothing and its content goes to no one; a
+            # late result is recorded as an orphan
+            v = env.value
+            if not (isinstance(v, Mapping) and v.get("kind") == "result"):
+                return _refused(f"task {a.task_id!r} attempt {a.attempt} was fenced on our side")
+            self.trace.append(OrphanResultEvent(
+                kind=TraceEventKind.ORPHAN_RESULT, node_id=self._spec.swarm,
+                sequence=len(self.trace), task_id=a.task_id, attempt=a.attempt,
+                child_node_id=f"{PEER_PREFIX}{peer}"))
+            return GateDecision(reason=f"gateway: task {a.task_id!r} attempt {a.attempt} "
+                                       "was fenced on our side (orphan result)",
+                                category="orphan_result")
         if a != state.assignment:
             return _refused(f"a reply names an attempt of {a.task_id!r} we did not send")
         verdict = ld.receive_foreign(False, self._declaration(peer, now), self._assertion(env))

@@ -211,9 +211,11 @@ class HttpPeerTransport:
         self._ours = gateway.swarm
 
     def submit(self, from_lane: str, lane: str, text: object, root: CausalRoot,
-               *, message_class: str = "default") -> Assignment:
+               *, message_class: str = "default", task_id: str | None = None) -> Assignment:
+        """Send a task; with ``task_id``, the next attempt at an earlier one."""
         env = self._gw.outbound(from_lane, f"peer:{self._peer}/{lane}", text, root,
-                                now=self._clock(), message_class=message_class)
+                                now=self._clock(), message_class=message_class,
+                                task_id=task_id)
         if isinstance(env, GateDecision):
             raise PeerRefused(env.reason)
         assert env.assignment is not None
@@ -222,7 +224,7 @@ class HttpPeerTransport:
                        "accepted")
         except Exception:
             # the peer never took it: this attempt ends here
-            self._gw.book.fence_attempt(env.assignment, "submit_failed")
+            self._gw.fence(env.assignment, "submit_failed")
             raise
         return env.assignment
 
@@ -256,7 +258,7 @@ class HttpPeerTransport:
 
     def cancel(self, task: Assignment) -> None:
         """Fence the task on our side, then tell the peer if it answers."""
-        self._gw.book.fence_attempt(task, "cancelled")
+        self._gw.fence(task, "cancelled")
         try:
             self._call("POST", self._path(task, "cancel"), None)
         except PeerRefused:
