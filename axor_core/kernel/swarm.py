@@ -50,7 +50,7 @@ SELECTOR_KEYS = frozenset({"lane", "cohort", "template", "host", "slot", "varian
                            "runtime", "provider", "model"})
 _NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _SPEC_KEYS = frozenset({"swarm", "lanes", "template", "pools", "budgets", "flow",
-                        "lifetime", "route_mode", "probe_rate", "variants"})
+                        "lifetime", "route_mode", "probe_rate", "variants", "peers"})
 _LANE_KEYS = frozenset({"replicas", "focus", "open_prs", "open_prs_per_agent"})
 MAX_LANES = 256
 MAX_REPLICAS = 10_000
@@ -89,6 +89,8 @@ class SwarmSpec:
     # variant -> {runtime, provider, model, account_class}; empty: variants
     # are names only and the host decides what runs
     variants: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
+    # F1: the peer swarms it federates with; undeclared is L0
+    peers: Mapping[str, Mapping] = field(default_factory=dict)
 
 
 @dataclass
@@ -161,6 +163,47 @@ def _variants(raw: object) -> dict[str, dict[str, str]]:
     return out
 
 
+_PEER_SPEC_KEYS = frozenset({"level", "public_key", "governance_attested",
+                             "discount_classes", "send_lanes", "receive_lanes",
+                             "usd_per_hour"})
+_HEX_KEY = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _peers(raw: object, lanes: Mapping[str, Lane]) -> dict[str, dict]:
+    """The spec's ``peers`` (plan F1): per peer swarm its level, its
+    federation key, the message classes the L2 discount applies to, the
+    lanes that may send to it and take tasks from it, its budget."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping) or len(raw) > MAX_LANES:
+        raise ValueError(f"peers is a map of up to {MAX_LANES}")
+    out = {}
+    for name, p in raw.items():
+        if not _NAME.match(str(name)) or not isinstance(p, Mapping):
+            raise ValueError(f"peer {str(name)[:40]!r} is a swarm name with a map")
+        if set(p) - _PEER_SPEC_KEYS:
+            raise ValueError(f"peer {name}: unknown keys {sorted(set(p) - _PEER_SPEC_KEYS)}")
+        level = str(p.get("level", "L0"))
+        if level not in ("L0", "L1", "L2"):
+            raise ValueError(f"peer {name}: level is L0, L1 or L2")
+        key = str(p.get("public_key", ""))
+        if (key or level != "L0") and not _HEX_KEY.match(key):
+            raise ValueError(f"peer {name}: {level} needs its ed25519 public_key (hex)")
+        entry: dict = {"level": level, "public_key": key,
+                       "governance_attested": bool(p.get("governance_attested", False))}
+        for k in ("discount_classes", "send_lanes", "receive_lanes"):
+            names = p.get(k, [])
+            if not isinstance(names, list) or not all(
+                    isinstance(n, str) and _NAME.match(n) for n in names):
+                raise ValueError(f"peer {name}: {k} is a list of names")
+            if k != "discount_classes" and set(names) - set(lanes):
+                raise ValueError(f"peer {name}: no lane {sorted(set(names) - set(lanes))}")
+            entry[k] = sorted(set(names))
+        entry["usd_per_hour"] = _num(p.get("usd_per_hour", 0), f"peer {name} usd_per_hour")
+        out[str(name)] = entry
+    return out
+
+
 def parse_spec(body: Mapping, seq: int) -> SwarmSpec | Refusal:
     """A signed spec's body as a :class:`SwarmSpec`. Unknown keys, ill-typed
     values or names are refused, never guessed."""
@@ -230,7 +273,8 @@ def parse_spec(body: Mapping, seq: int) -> SwarmSpec | Refusal:
             usd_total=_num(budgets.get("usd_total", 0), "usd_total"),
             usd_per_hour=_num(budgets.get("usd_per_hour", 0), "usd_per_hour"),
             lifetime={k: _int(v, f"lifetime {k}", 10**9) for k, v in lifetime.items()},
-            route_mode=route_mode, probe_rate=probe_rate, variants=variants)
+            route_mode=route_mode, probe_rate=probe_rate, variants=variants,
+            peers=_peers(body.get("peers"), lanes))
     except (ValueError, TypeError) as exc:
         return Refusal(f"not a swarm spec: {exc}")
 
