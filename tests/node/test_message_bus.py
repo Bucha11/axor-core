@@ -254,6 +254,33 @@ def test_peer_inbound_forged_assertion_falls_to_l0_evidenced() -> None:
                for e in received.payload["ladder_evidence"])
 
 
+def test_f0_the_l2_discount_applies_only_to_a_declared_message_class() -> None:
+    import dataclasses
+
+    from axor_core.federation.ladder import L2
+
+    signer = HmacSigner(shared_key=b"fed-key-32-bytes-long-xxxxxxxxxx")
+    bus, _ours, theirs, events = _peer_bus(L2)         # discounts "default" only
+    for n, cls in enumerate(("default", "status")):
+        value = f"their summary {n}"
+        theirs.register_value(value, CausalRoot.cross_process_in())
+        env = make_envelope(theirs, "partner", "ours", "peer", value, signer=signer,
+                            message_class=cls)
+        assert (cls == "default") == (env.signed_payload() == dataclasses.replace(
+            env, message_class="default").signed_payload())
+        bus.send(env)
+        evidence = [e for e in events if e.kind is EventKind.MESSAGE_RECEIVED][-1] \
+            .payload["ladder_evidence"]
+        assert ("l2_discount_applied" in evidence) == (cls == "default")
+    # the class is signed: relabelling a signed envelope breaks its assertion
+    env = make_envelope(theirs, "partner", "ours", "peer", "x", signer=signer,
+                        message_class="status")
+    bus.send(dataclasses.replace(env, message_class="default"))
+    evidence = [e for e in events if e.kind is EventKind.MESSAGE_RECEIVED][-1] \
+        .payload["ladder_evidence"]
+    assert any("assertion_forged" in e for e in evidence)
+
+
 # ── G3: envelope labels come from the sender's ledger ─────────────────────────
 
 

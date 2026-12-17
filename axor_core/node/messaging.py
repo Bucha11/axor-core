@@ -77,6 +77,8 @@ class MessageEnvelope:
     # which attempt of which task the sender is (Ch.4 §4a); None for a node
     # that is no task's attempt (a root, a size-1 node)
     assignment: Assignment | None = None
+    # what kind of message it is, for a peer's L2 discount classes (plan F0)
+    message_class: str = "default"
 
     def signed_payload(self) -> bytes:
         """Canonical byte string the federation signature covers. Binds
@@ -93,6 +95,9 @@ class MessageEnvelope:
         if self.assignment is not None:
             a = self.assignment
             base += f"\x1f{a.parent_id}\x1f{a.task_id}\x1f{a.attempt}\x1f{a.epoch}"
+        # the same rule: a default-class envelope signs the bytes it always did
+        if self.message_class != "default":
+            base += f"\x1fclass={self.message_class}"
         return base.encode()
 
 
@@ -106,6 +111,7 @@ def make_envelope(
     value_ref: str | None = None,
     signer: Signer | None = None,
     assignment: Assignment | None = None,
+    message_class: str = "default",
 ) -> MessageEnvelope:
     """Build an envelope for ``value``, deriving its labels from the sender's
     own per-value ledger (the value's ACTUAL provenance — clean stays clean,
@@ -119,6 +125,7 @@ def make_envelope(
         root=sender.derive_value(value),
         value_ref=value_ref or f"v_{content_fingerprint(value)[:12]}",
         assignment=assignment,
+        message_class=message_class,
     )
     if signer is not None:
         env = replace(
@@ -340,7 +347,7 @@ class InMemoryMessageBus:
             # the claim the ladder discounts.
             assertion = LabelAssertion(
                 peer_id=env.from_node,
-                message_class="default",
+                message_class=env.message_class,
                 sources=tuple(sorted(s.value for s in env.root.sources)),
                 sensitive=env.root.sensitive,
                 payload=env.signed_payload(),
