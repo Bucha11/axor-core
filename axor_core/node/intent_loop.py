@@ -1982,9 +1982,11 @@ class IntentLoop:
 
     def _level_floor(self) -> "DegradationLevel | None":
         """The operator's level floor, read at every check (plan G7)."""
-        if self._directives is None:
+        # a released adapter may predate the floor: it has none to give
+        read = getattr(self._directives, "level_floor", None)
+        if read is None:
             return None
-        value = self._directives.level_floor()
+        value = read()
         if value is None:
             return None
         return DegradationLevel(max(0, min(int(value), int(DegradationLevel.TERMINAL))))
