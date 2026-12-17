@@ -45,6 +45,14 @@ class AssignmentBook:
         self._tokens.pop(task_id, None)
         return nxt.assignment
 
+    def adopt(self, assignment: Assignment) -> None:
+        """Take back a live attempt this book began before a restart (its
+        state was kept outside). Only where none is known."""
+        if assignment.task_id not in self._tasks:
+            self._tasks[assignment.task_id] = TaskState(
+                assignment.task_id, assignment.attempt, assignment.epoch, verdicts.LIVE,
+                assignment.parent_id)
+
     def attach(self, task_id: str, cancel_token: Any) -> None:
         self._tokens[task_id] = cancel_token
 

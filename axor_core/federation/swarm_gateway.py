@@ -226,6 +226,13 @@ class SwarmGateway:
         self._tries[task_id] = self._tries.get(task_id, 0) + 1
         return self._sign(env)
 
+    def adopt(self, task: Assignment, peer: str) -> None:
+        """A task we sent ``peer`` before a restart, still live: its reply is
+        taken again (and a late one for a fenced attempt is still an orphan)."""
+        self.book.adopt(task)
+        self._sent.setdefault(task.task_id, peer)
+        self._tries.setdefault(task.task_id, task.attempt)
+
     def fence(self, task: Assignment, reason: str) -> bool:
         """End our side of a task sent to a peer (cancel, timeout): nothing the
         peer sends for that attempt later settles it."""

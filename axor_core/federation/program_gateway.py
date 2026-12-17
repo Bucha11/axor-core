@@ -83,6 +83,13 @@ class Leg:
     history: list = field(default_factory=list)   # (member, attempt, why it ended)
 
 
+def _swarm_of(requests: Mapping, member: str) -> str:
+    try:
+        return str(requests[member]["spec"]["doc"]["body"]["swarm"])
+    except (KeyError, TypeError):
+        return ""
+
+
 class ProgramGateway:
     def __init__(self, program: pg.Program, private_hex: str, org: op.OrgContext) -> None:
         # members are org peers whoever runs the gateway: no operator's namespace,
@@ -92,6 +99,7 @@ class ProgramGateway:
         self.gateway = SwarmGateway(program_spec(program), private_hex, org=org)
         self.members: dict[str, Admission] = {}
         self.legs: dict[str, Leg] = {}
+        self.requests: dict[str, Any] = {}     # member -> the join it was admitted on
 
     def join(self, request: Any, *, now: int) -> Admission | JoinRefused:
         try:
@@ -137,6 +145,7 @@ class ProgramGateway:
         if over:
             return JoinRefused(tuple(over))
         admitted = Admission(member.id, spec.swarm, key, digest, seq)
+        self.requests[member.id] = request
         old = self.members.get(member.id)
         if old is not None and old.swarm != spec.swarm:
             self.gateway.remove_peer(old.swarm)
@@ -156,9 +165,50 @@ class ProgramGateway:
         for leg in moved:
             self._fence(leg, "member_left")
         admitted = self.members.pop(member, None)
+        self.requests.pop(member, None)
         if admitted is not None:
             self.gateway.remove_peer(admitted.swarm)
         return [self._fallback(leg, now, submit) for leg in moved] if submit else moved
+
+    # ── a restart ────────────────────────────────────────────────────────────
+
+    def snapshot(self) -> dict:
+        """What a restart needs: the joins members were admitted on, and the legs."""
+        return {"program_seq": self.program.seq, "requests": dict(self.requests),
+                "legs": [{"workstream": leg.workstream, "member": leg.member,
+                          "attempt": leg.attempt, "task": leg.task.as_dict(),
+                          "lease_until": leg.lease_until, "status": leg.status,
+                          "history": [list(h) for h in leg.history]}
+                         for leg in self.legs.values()]}
+
+    def restore(self, state: Mapping, *, now: int) -> list[str]:
+        """Take a snapshot back: each join is checked again now (one that no
+        longer holds is dropped; its member joins again), and the legs come
+        back, their live tasks adopted so replies are taken once the member
+        is in again; a member that does not return loses them when its lease
+        lapses. Returns the members that must join again."""
+        lost = []
+        for member, request in dict(state.get("requests") or {}).items():
+            if not isinstance(self.join(request, now=now), Admission):
+                lost.append(str(member))
+        for raw in state.get("legs") or []:
+            try:
+                t = raw["task"]
+                task = Assignment(str(t["task_id"]), int(t["attempt"]), int(t["epoch"]),
+                                  str(t.get("parent_id", "")))
+                leg = Leg(str(raw["workstream"]), str(raw["member"]), int(raw["attempt"]),
+                          task, float(raw["lease_until"]), str(raw["status"]),
+                          [tuple(h) for h in raw.get("history") or []])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if leg.workstream not in self.program.workstreams:
+                continue
+            self.legs[leg.workstream] = leg
+            swarm = _swarm_of(state.get("requests") or {}, leg.member)
+            if leg.status == LIVE and swarm:
+                # its member may join again first: the lease, not the restart, decides
+                self.gateway.adopt(task, swarm)
+        return lost
 
     # ── PG8: legs ────────────────────────────────────────────────────────────
 
@@ -246,7 +296,7 @@ class ProgramGateway:
         lanes = self.gateway.entry_lanes(swarm)
         if not lanes:
             return JoinRefused((f"{member}'s swarm offers no lane for program work",))
-        text = json.dumps({"program": self.program.id, "workstream": ws.id,
+        text = json.dumps({"program": self.program.id, "member": member, "workstream": ws.id,
                            "attempt": attempt, "paths": list(ws.paths),
                            "interfaces": list(ws.interfaces), "gates": list(ws.gates),
                            "branch": f"{self.program.integration_branch}/{member}/{ws.id}"},

@@ -260,3 +260,24 @@ def test_pg8_waiting_work_moves_once_its_fallback_joins_and_a_left_member_holds_
     assert gw.finished("ui", moved.task)
     gw.leave("ada", now=NOW + 11 * HOUR)
     assert gw.holder("ui") is None          # a member who left: its work stays unmerged
+
+
+def test_pg8_a_restarted_gateway_takes_its_members_and_live_legs_back(setup) -> None:
+    o, gw = setup
+    _both(o, gw)
+    sent: list = []
+    leg = gw.assign("ui", now=NOW, submit=_submit(gw, sent))
+    state = json.loads(json.dumps(gw.snapshot()))
+    again = ProgramGateway(gw.program, PROGRAM_SK, o.context())
+    assert again.restore(state, now=NOW + 60) == []
+    assert set(again.members) == {"bob", "ada"}
+    back = again.legs["ui"]
+    assert (back.member, back.attempt, back.task) == ("bob", 1, leg.task)
+    # bob's reply for the live attempt is taken by the restarted gateway
+    reply = MessageEnvelope(msg_id="r1", from_node="bob-swarm", to_node=again.gateway.swarm,
+                            edge_kind=EDGE_PEER, value={"kind": "result", "body": "ok"},
+                            root=CausalRoot.constant(), assignment=leg.task)
+    signer = Ed25519Signer(bytes.fromhex(BOB_SWARM_SK))
+    reply = MessageEnvelope(**{**reply.__dict__, "signature": signer.sign(reply.signed_payload()),
+                               "algorithm": signer.algorithm})
+    assert not isinstance(again.gateway.accept_reply(reply, now=NOW + 60), GateDecision)
