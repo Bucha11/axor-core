@@ -208,3 +208,16 @@ def test_f4_a_task_with_its_result_is_not_sent_again(pair) -> None:
     assert client.result(task) is not None
     with pytest.raises(PeerRefused, match="already has its result"):
         client.submit("work", "review", "again", CausalRoot.constant(), task_id=task.task_id)
+
+
+def test_f3_a_gateway_serves_its_card() -> None:
+    theirs = SwarmGateway(_spec("theirs", "ours", OURS_PUB, receive_lanes=["review"]), THEIRS)
+    card = _card("theirs", THEIRS)
+    server = PeerTaskServer(theirs, lambda t: None, card=card)
+    server.start()
+    try:
+        ours = SwarmGateway(_spec("ours", "theirs", THEIRS_PUB, send_lanes=["work"]), OURS)
+        client = HttpPeerTransport(ours, "theirs", server.url, timeout=2)
+        assert ours.open("theirs", client.card(), now=NOW).level == ld.L2
+    finally:
+        server.stop()

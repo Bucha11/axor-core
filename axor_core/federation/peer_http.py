@@ -82,8 +82,11 @@ class PeerTaskServer:
 
     def __init__(self, gateway: SwarmGateway, on_task: Callable[[InboundTask], None], *,
                  host: str = "127.0.0.1", port: int = 0,
-                 clock: Callable[[], float] = time.time) -> None:
+                 clock: Callable[[], float] = time.time,
+                 card: Mapping | Callable[[], Mapping] | None = None) -> None:
         self._gw, self._on_task, self._clock = gateway, on_task, clock
+        # our signed card, served to peers at GET /card (a callable: signed afresh)
+        self._card = card
         self._tasks: dict[tuple[str, str], _Task] = {}
         self._lock = threading.Lock()
         self._http = ThreadingHTTPServer((host, port), self._handler())
@@ -139,6 +142,8 @@ class PeerTaskServer:
                 self._tasks[(got.peer, got.origin.task_id)] = _Task(got)
             self._on_task(got)
             return 200, self._signed(got, {"kind": "accepted"}, CausalRoot.constant())
+        if method == "GET" and path == "/card" and self._card is not None:
+            return 200, self._card() if callable(self._card) else self._card
         parts = path.strip("/").split("/")
         if len(parts) != 4 or parts[0] != "tasks":
             return 404, {"refused": "no such route"}
@@ -255,6 +260,10 @@ class HttpPeerTransport:
         if self._gw.book.returned(task) != "settle":
             raise PeerRefused(f"a late result for {task.task_id!r} does not settle it")
         return value["body"], verdict
+
+    def card(self) -> Any:
+        """The peer's card, as its gateway serves it (checked when opened)."""
+        return self._call("GET", "/card")
 
     def cancel(self, task: Assignment) -> None:
         """Fence the task on our side, then tell the peer if it answers."""
