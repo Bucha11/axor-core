@@ -21,10 +21,13 @@ member by itself, and a member cannot exceed the ceiling.
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Mapping
-from dataclasses import dataclass
+import json
+import logging
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from typing import Any
 
+from axor_core.contracts.assignment import Assignment
 from axor_core.federation import org_peer as op
 from axor_core.federation import swarm_card as sc
 from axor_core.federation.swarm_gateway import SwarmGateway
@@ -33,6 +36,7 @@ from axor_core.kernel import program as pg
 from axor_core.kernel import swarm as sw
 
 PROGRAM_LANE = "program"
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -60,6 +64,25 @@ def program_spec(program: pg.Program) -> sw.SwarmSpec:
                         pools=(), usd_total=0.0, usd_per_hour=0.0, lifetime={})
 
 
+# submit(swarm, lane, text) -> the task's assignment on our side (F3/F4)
+Submit = Callable[[str, str, str], Assignment]
+
+LIVE, FENCED, DONE = "live", "fenced", "done"
+
+
+@dataclass
+class Leg:
+    """A workstream assigned to a member (PG8): the program sees this, not
+    the member's slots."""
+    workstream: str
+    member: str
+    attempt: int
+    task: Assignment
+    lease_until: float
+    status: str = LIVE
+    history: list = field(default_factory=list)   # (member, attempt, why it ended)
+
+
 class ProgramGateway:
     def __init__(self, program: pg.Program, private_hex: str, org: op.OrgContext) -> None:
         # members are org peers whoever runs the gateway: no operator's namespace,
@@ -68,6 +91,7 @@ class ProgramGateway:
         self.program, self.org = program, org
         self.gateway = SwarmGateway(program_spec(program), private_hex, org=org)
         self.members: dict[str, Admission] = {}
+        self.legs: dict[str, Leg] = {}
 
     def join(self, request: Any, *, now: int) -> Admission | JoinRefused:
         try:
@@ -124,8 +148,111 @@ class ProgramGateway:
         self.gateway.open(spec.swarm, card, now=now, chain=chain)
         return admitted
 
-    def leave(self, member: str) -> None:
-        """A member left (stop, revocation): its channel closes (PG8 fences)."""
+    def leave(self, member: str, *, now: float, submit: Submit | None = None) -> list[Leg]:
+        """A member left (stop, revocation): its channel closes, its legs are
+        fenced and go to their fallback members, as a lapsed lease does."""
+        moved = [leg for leg in self.legs.values() if leg.member == member and
+                 leg.status == LIVE]
+        for leg in moved:
+            self._fence(leg, "member_left")
         admitted = self.members.pop(member, None)
         if admitted is not None:
             self.gateway.remove_peer(admitted.swarm)
+        return [self._fallback(leg, now, submit) for leg in moved] if submit else moved
+
+    # ── PG8: legs ────────────────────────────────────────────────────────────
+
+    def assign(self, workstream: str, *, now: float, submit: Submit,
+               member: str | None = None) -> Leg | JoinRefused:
+        """Open a leg: the workstream to ``member`` (or the first of its
+        members admitted), as a task to the member's swarm."""
+        ws = self.program.workstreams.get(workstream)
+        if ws is None:
+            return JoinRefused((f"no workstream {workstream}",))
+        held = self.legs.get(workstream)
+        if held is not None and held.status == LIVE:
+            return JoinRefused((f"{workstream} is {held.member}'s (attempt {held.attempt})",))
+        who = member or next((m for m in ws.members if m in self.members), None)
+        if who is None or who not in self.members or (
+                member is not None and member not in (*ws.members, ws.fallback_member)):
+            return JoinRefused((f"no admitted member may take {workstream}",))
+        return self._open(ws, who, (held.attempt + 1) if held else 1, now, submit,
+                          held.history if held else [])
+
+    def renew(self, workstream: str, task: Assignment, *, now: float) -> bool:
+        """The member answered for the leg's own ``task``, within its lease:
+        the lease runs on. A late word from a fenced attempt renews nothing."""
+        leg = self.legs.get(workstream)
+        if leg is None or leg.status != LIVE or leg.task != task or now >= leg.lease_until:
+            return False
+        lease = self.program.members[leg.member].lease_hours * 3600
+        leg.lease_until = max(leg.lease_until, now + lease)
+        return True
+
+    def expire(self, *, now: float, submit: Submit) -> list[Leg]:
+        """Legs whose lease lapsed: fenced (a late result is an orphan), and
+        the workstream goes to its fallback member as the next attempt. This,
+        and a member leaving, is the only automatic move."""
+        out = []
+        for leg in list(self.legs.values()):
+            if leg.status == LIVE and now >= leg.lease_until:
+                self._fence(leg, "lease_lapsed")
+                out.append(self._fallback(leg, now, submit))
+            elif leg.status == FENCED and self._fallback_ready(leg):
+                # it waited: its fallback joined since, or sending failed before
+                out.append(self._fallback(leg, now, submit))
+        return out
+
+    def _fallback_ready(self, leg: Leg) -> bool:
+        fb = self.program.workstreams[leg.workstream].fallback_member
+        return fb != leg.member and fb in self.members
+
+    def finished(self, workstream: str, task: Assignment) -> bool:
+        """The leg's member delivered (its result settled): True if ``task``
+        is the leg's live attempt."""
+        leg = self.legs.get(workstream)
+        if leg is None or leg.status != LIVE or leg.task != task:
+            return False
+        leg.status = DONE
+        return True
+
+    def holder(self, workstream: str) -> str | None:
+        """Whose work on ``workstream`` the program takes now (PG4/PG5 gate):
+        the live or finished leg's member; nobody's when fenced."""
+        leg = self.legs.get(workstream)
+        return leg.member if leg is not None and leg.status in (LIVE, DONE) \
+            and leg.member in self.members else None
+
+    def _fence(self, leg: Leg, why: str) -> None:
+        self.gateway.fence(leg.task, why)
+        leg.status = FENCED
+        leg.history.append((leg.member, leg.attempt, why))
+
+    def _fallback(self, leg: Leg, now: float, submit: Submit) -> Leg:
+        if not self._fallback_ready(leg):
+            return leg                       # waits: nobody to move it to
+        fb = self.program.workstreams[leg.workstream].fallback_member
+        try:
+            got = self._open(self.program.workstreams[leg.workstream], fb, leg.attempt + 1,
+                             now, submit, leg.history)
+        except Exception:
+            log.exception("moving %s to %s failed", leg.workstream, fb)
+            return leg
+        return got if isinstance(got, Leg) else leg
+
+    def _open(self, ws: pg.Workstream, member: str, attempt: int, now: float,
+              submit: Submit, history: list) -> Leg | JoinRefused:
+        swarm = self.members[member].swarm
+        lanes = self.gateway.entry_lanes(swarm)
+        if not lanes:
+            return JoinRefused((f"{member}'s swarm offers no lane for program work",))
+        text = json.dumps({"program": self.program.id, "workstream": ws.id,
+                           "attempt": attempt, "paths": list(ws.paths),
+                           "interfaces": list(ws.interfaces), "gates": list(ws.gates),
+                           "branch": f"{self.program.integration_branch}/{member}/{ws.id}"},
+                          sort_keys=True)
+        task = submit(swarm, lanes[0], text)
+        leg = Leg(ws.id, member, attempt, task,
+                  now + self.program.members[member].lease_hours * 3600, LIVE, list(history))
+        self.legs[ws.id] = leg
+        return leg

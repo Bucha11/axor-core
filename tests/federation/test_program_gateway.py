@@ -1,6 +1,8 @@
 """Plan PG2: a member's swarm joins a program only within its ceiling."""
 from __future__ import annotations
 
+import json
+
 import pytest
 
 pytest.importorskip("cryptography")
@@ -8,10 +10,20 @@ pytest.importorskip("cryptography")
 from axor_core.federation import ladder as ld
 from axor_core.federation import org as fo
 from axor_core.federation import swarm_card as sc
-from axor_core.federation.program_gateway import Admission, JoinRefused, ProgramGateway
+from axor_core.federation.program_gateway import (
+    Admission,
+    JoinRefused,
+    Leg,
+    ProgramGateway,
+)
+from axor_core.federation.signing import Ed25519Signer
 from axor_core.kernel import org as ko
 from axor_core.kernel import program as pg
 from axor_core.kernel import swarm as sw
+from axor_core.kernel.messaging import EDGE_PEER
+from axor_core.node.messaging import MessageEnvelope
+from axor_core.policy.gates import GateDecision
+from axor_core.taint.causal_root import CausalRoot
 from tests.federation.test_org_peer import TwoOperators
 from tests.kernel.test_org import DAY, NOW, ORG
 from tests.kernel.test_program import body as program_body
@@ -28,10 +40,11 @@ def _program(**over) -> pg.Program:
     return got
 
 
-def _spec(o: TwoOperators, *, operator: str = "bob", seq: int = 1, **over) -> dict:
-    body = {"kind": "spec", "org": ORG, "swarm": "bob-swarm", "doc_id": "spec/bob-swarm",
+def _spec(o: TwoOperators, *, operator: str = "bob", seq: int = 1, swarm: str = "bob-swarm",
+          **over) -> dict:
+    body = {"kind": "spec", "org": ORG, "swarm": swarm, "doc_id": f"spec/{swarm}",
             "seq": seq, "issued_at": NOW - 60, "not_after": NOW + 30 * DAY,
-            "namespace": f"operator/{operator}/swarm/bob-swarm", "lanes": LANES,
+            "namespace": f"operator/{operator}/swarm/{swarm}", "lanes": LANES,
             "variants": VARIANTS, "template": {"id": "worker", "version": "1"},
             "pools": ["laptop"], "egress": ["pypi.org"], **over}
     key, cert = (o.bob_sk, o.bob) if operator == "bob" else (o.op_sk, o.op)
@@ -39,11 +52,13 @@ def _spec(o: TwoOperators, *, operator: str = "bob", seq: int = 1, **over) -> di
 
 
 def _join(gw: ProgramGateway, o: TwoOperators, spec: dict, *, swarm_of: str = "bob",
-          card_body: dict | None = None):
-    card = sc.card("bob-swarm", BOB_SWARM_SK, kernel_version="0.13.4",
-                   spec_digest=ko.digest(card_body or spec["doc"]["body"]), now=NOW - 5)
+          card_body: dict | None = None, swarm: str = "bob-swarm",
+          keys: tuple[str, str] = (BOB_SWARM_SK, BOB_SWARM_PK)):
+    card = sc.card(swarm, keys[0], kernel_version="0.13.4",
+                   spec_digest=ko.digest(card_body or spec["doc"]["body"]), now=NOW - 5,
+                   entry_points={"work": {"type": "string"}})
     return gw.join({"card": card, "spec": spec,
-                    "swarm_chain": o.swarm_chain(swarm_of, BOB_SWARM_PK, "sw-b")}, now=NOW)
+                    "swarm_chain": o.swarm_chain(swarm_of, keys[1], f"sw-{swarm}")}, now=NOW)
 
 
 @pytest.fixture
@@ -124,7 +139,7 @@ def test_pg2_6_a_narrowing_program_version_narrows_a_running_member_at_once(setu
 def test_pg2_leaving_closes_the_member_s_channel(setup) -> None:
     o, gw = setup
     assert isinstance(_join(gw, o, _spec(o)), Admission)
-    gw.leave("bob")
+    gw.leave("bob", now=NOW)
     assert gw.gateway.channel("bob-swarm") is None and "bob" not in gw.members
 
 
@@ -155,5 +170,93 @@ def test_pg2_a_malformed_join_is_refused_not_raised(setup, chain) -> None:
 def test_pg2_a_member_that_left_is_heard_no_more(setup) -> None:
     o, gw = setup
     _join(gw, o, _spec(o))
-    gw.leave("bob")
+    gw.leave("bob", now=NOW)
     assert "bob-swarm" not in gw.gateway._peers
+
+
+# ── PG8: legs ───────────────────────────────────────────────────────────────
+
+ADA_SWARM_SK, ADA_SWARM_PK = fo.new_key()
+HOUR = 3600
+
+
+def _both(o: TwoOperators, gw: ProgramGateway) -> None:
+    assert isinstance(_join(gw, o, _spec(o)), Admission)
+    ada = _spec(o, operator="ada", swarm="ada-swarm")
+    assert isinstance(_join(gw, o, ada, swarm_of="ada", swarm="ada-swarm",
+                            keys=(ADA_SWARM_SK, ADA_SWARM_PK)), Admission)
+
+
+def _submit(gw: ProgramGateway, sent: list):
+    def submit(swarm: str, lane: str, text: str):
+        env = gw.gateway.outbound("program", f"peer:{swarm}/{lane}", text,
+                                  CausalRoot.constant(), now=NOW)
+        assert not isinstance(env, GateDecision), env
+        sent.append((swarm, lane, json.loads(text)))
+        return env.assignment
+    return submit
+
+
+def test_pg8_a_lid_closed_overnight_moves_nothing_a_lapsed_lease_moves_to_the_fallback(
+        setup) -> None:
+    o, gw = setup
+    _both(o, gw)
+    sent: list = []
+    leg = gw.assign("ui", now=NOW, submit=_submit(gw, sent))
+    assert isinstance(leg, Leg) and leg.member == "bob" and leg.attempt == 1
+    assert sent[0][:2] == ("bob-swarm", "work")
+    assert sent[0][2]["branch"] == "program/auth/bob/ui"
+    assert gw.expire(now=NOW + 6 * HOUR, submit=_submit(gw, sent)) == []
+    [moved] = gw.expire(now=NOW + 9 * HOUR, submit=_submit(gw, sent))
+    assert (moved.member, moved.attempt) == ("ada", 2)
+    assert moved.history == [("bob", 1, "lease_lapsed")]
+    assert gw.holder("ui") == "ada"
+    # bob's late result for attempt 1 settles nothing
+    late = MessageEnvelope(msg_id="late", from_node="bob-swarm", to_node=gw.gateway.swarm,
+                           edge_kind=EDGE_PEER, value={"kind": "result", "body": "done"},
+                           root=CausalRoot.constant(), assignment=leg.task)
+    signer = Ed25519Signer(bytes.fromhex(BOB_SWARM_SK))
+    late = MessageEnvelope(**{**late.__dict__, "signature": signer.sign(late.signed_payload()),
+                              "algorithm": signer.algorithm})
+    got = gw.gateway.accept_reply(late, now=NOW + 9 * HOUR)
+    assert isinstance(got, GateDecision) and got.category == "orphan_result"
+
+
+def test_pg8_a_renewed_lease_holds_and_a_member_leaving_moves_its_work(setup) -> None:
+    o, gw = setup
+    _both(o, gw)
+    sent: list = []
+    leg = gw.assign("ui", now=NOW, submit=_submit(gw, sent))
+    assert not gw.renew("ui", leg.task.__class__("t_other", 1, 0, "x"), now=NOW + 7 * HOUR)
+    assert gw.renew("ui", leg.task, now=NOW + 7 * HOUR)
+    assert gw.expire(now=NOW + 9 * HOUR, submit=_submit(gw, sent)) == []
+    [moved] = gw.leave("bob", now=NOW + 10 * HOUR, submit=_submit(gw, sent))
+    assert moved.member == "ada" and moved.history[-1] == ("bob", 1, "member_left")
+
+
+def test_pg8_with_no_fallback_admitted_the_work_waits(setup) -> None:
+    o, gw = setup
+    assert isinstance(_join(gw, o, _spec(o)), Admission)         # ada never joined
+    sent: list = []
+    gw.assign("ui", now=NOW, submit=_submit(gw, sent))
+    [leg] = gw.expire(now=NOW + 9 * HOUR, submit=_submit(gw, sent))
+    assert leg.status == "fenced" and gw.holder("ui") is None and len(sent) == 1
+    assert isinstance(gw.assign("api", now=NOW, submit=_submit(gw, sent)), JoinRefused)
+
+
+
+def test_pg8_waiting_work_moves_once_its_fallback_joins_and_a_left_member_holds_nothing(
+        setup) -> None:
+    o, gw = setup
+    assert isinstance(_join(gw, o, _spec(o)), Admission)
+    sent: list = []
+    first = gw.assign("ui", now=NOW, submit=_submit(gw, sent))
+    gw.expire(now=NOW + 9 * HOUR, submit=_submit(gw, sent))     # waits: no ada yet
+    ada = _spec(o, operator="ada", swarm="ada-swarm")
+    _join(gw, o, ada, swarm_of="ada", swarm="ada-swarm", keys=(ADA_SWARM_SK, ADA_SWARM_PK))
+    [moved] = gw.expire(now=NOW + 10 * HOUR, submit=_submit(gw, sent))
+    assert (moved.member, moved.attempt) == ("ada", 2)
+    assert first.history == [("bob", 1, "lease_lapsed")]           # its own, unshared
+    assert gw.finished("ui", moved.task)
+    gw.leave("ada", now=NOW + 11 * HOUR)
+    assert gw.holder("ui") is None          # a member who left: its work stays unmerged

@@ -145,6 +145,10 @@ class SwarmGateway:
         """A channel stands only while the card it was opened on is valid."""
         return peer in self._channels and now < self._expires.get(peer, 0)
 
+    def entry_lanes(self, peer: str) -> tuple[str, ...]:
+        """The lanes the peer's card offers for tasks, in name order."""
+        return tuple(sorted(self._offers.get(peer, (frozenset(), frozenset()))[0]))
+
     def channel(self, peer: str) -> ld.ChannelGrant | None:
         return self._channels.get(peer)
 
