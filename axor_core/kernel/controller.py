@@ -19,10 +19,9 @@ order that the client's signer checks against the spec (M13).
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
 from dataclasses import dataclass, field
 
-from axor_core.kernel.swarm import Effective, holds, matches
+from axor_core.kernel.swarm import Effective, SwarmSpec, holds, matches
 
 # the actions that keep a slot from running at all (quarantine lets it run:
 # no new PRs, no bus writes — the agent's own side enforces that)
@@ -68,13 +67,14 @@ class Round:
     unplaced: list[dict] = field(default_factory=list)   # wanted, no host had room
 
 
-def _labels(spec_template: Mapping, slot: str, lane: str, variant: str, host: str,
+def _labels(spec: SwarmSpec, slot: str, lane: str, variant: str, host: str,
             attempt: int, cohort: str = "") -> dict[str, str]:
     """What the controller writes into the spawn event (M4): the labels every
-    selector is matched against."""
+    selector is matched against, with the variant's runtime, provider, model
+    and account class (H1) when the spec declares them."""
     return {"lane": lane, "variant": variant, "slot": slot, "host": host,
-            "template": f"{spec_template['id']}@{spec_template['version']}",
-            "cohort": cohort, "attempt": str(attempt)}
+            "template": f"{spec.template['id']}@{spec.template['version']}",
+            "cohort": cohort, "attempt": str(attempt), **spec.variants.get(variant, {})}
 
 
 def reconcile(eff: Effective, slots: list[Slot], hosts: list[Host], now: float, *,
@@ -101,7 +101,7 @@ def reconcile(eff: Effective, slots: list[Slot], hosts: list[Host], now: float, 
             out.unplaced.append({"slot": slot, "lane": lane, "variant": variant,
                                  "attempt": attempt})
             return
-        labels = _labels(spec.template, slot, lane, variant, host, attempt, cohort)
+        labels = _labels(spec, slot, lane, variant, host, attempt, cohort)
         if holds(eff, labels) & _NOT_RUNNING:
             # held where it would run (a stopped slot, a paused cohort): it
             # does not escape by moving to another host
@@ -142,7 +142,7 @@ def reconcile(eff: Effective, slots: list[Slot], hosts: list[Host], now: float, 
                                    "attempt": s.attempt,
                                    "reason": "stopped" if state.stopped else "scale_down"})
             for s in keep:
-                labels = _labels(spec.template, s.slot, lane_name, variant, s.host,
+                labels = _labels(spec, s.slot, lane_name, variant, s.host,
                                  s.attempt, s.cohort)
                 held = holds(eff, labels)
                 if "stop" in held:

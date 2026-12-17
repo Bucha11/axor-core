@@ -2,6 +2,8 @@
 
 **M1, the spec.** One operator-signed document (kind ``spec``, plan O1) gives:
 - lanes, each with replicas per variant and a focus;
+- the variants (H1, H2): which runtime, provider and model each runs, and
+  whether on a person's own subscription seat or through the API;
 - the versioned agent template;
 - the placement pools;
 - the budgets (total, per hour);
@@ -37,13 +39,23 @@ from axor_core.kernel.org import NARROWING_ACTIONS, Refusal
 
 ROUTE_MODES = frozenset({"merge_gate", "train"})
 # what a selector may name: the labels written at spawn (M4)
-SELECTOR_KEYS = frozenset({"lane", "cohort", "template", "host", "slot", "variant"})
+SELECTOR_KEYS = frozenset({"lane", "cohort", "template", "host", "slot", "variant",
+                           "runtime", "provider", "model"})
 _NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _SPEC_KEYS = frozenset({"swarm", "lanes", "template", "pools", "budgets", "flow",
-                        "lifetime", "route_mode", "probe_rate"})
+                        "lifetime", "route_mode", "probe_rate", "variants"})
 _LANE_KEYS = frozenset({"replicas", "focus", "open_prs", "open_prs_per_agent"})
 MAX_LANES = 256
 MAX_REPLICAS = 10_000
+# H2: the providers each runtime can drive
+RUNTIME_PROVIDERS = {
+    "claude-code": frozenset({"anthropic"}),
+    "codex": frozenset({"openai"}),
+    "qwen-code": frozenset({"qwen", "openrouter", "deepseek", "openai-compatible"}),
+}
+ACCOUNT_CLASSES = frozenset({"subscription", "api"})
+_VARIANT_KEYS = frozenset({"runtime", "provider", "model", "account_class"})
+_MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,127}$")
 
 
 @dataclass(frozen=True)
@@ -67,6 +79,9 @@ class SwarmSpec:
     lifetime: Mapping[str, int]          # turns, hours, tokens
     route_mode: str = "merge_gate"
     probe_rate: float = 0.0
+    # variant -> {runtime, provider, model, account_class}; empty: variants
+    # are names only and the host decides what runs
+    variants: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
 
 
 @dataclass
@@ -110,6 +125,34 @@ def _num(value: object, name: str) -> float:
     return float(value)
 
 
+def _variants(raw: object) -> dict[str, dict[str, str]]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping) or len(raw) > MAX_LANES:
+        raise ValueError(f"variants is a map of up to {MAX_LANES}")
+    out = {}
+    for name, v in raw.items():
+        if not _NAME.match(str(name)) or not isinstance(v, Mapping):
+            raise ValueError(f"variant {str(name)[:40]!r} is a name with a map")
+        if set(v) - _VARIANT_KEYS:
+            raise ValueError(f"variant {name}: unknown keys {sorted(set(v) - _VARIANT_KEYS)}")
+        runtime, provider = str(v.get("runtime", "")), str(v.get("provider", ""))
+        if runtime not in RUNTIME_PROVIDERS:
+            raise ValueError(f"variant {name}: runtime is one of {sorted(RUNTIME_PROVIDERS)}")
+        if provider not in RUNTIME_PROVIDERS[runtime]:
+            raise ValueError(f"variant {name}: {runtime} cannot drive provider {provider[:40]!r}"
+                             f" (it drives {sorted(RUNTIME_PROVIDERS[runtime])})")
+        model = str(v.get("model", ""))
+        if model and not _MODEL.match(model):
+            raise ValueError(f"variant {name}: model {model[:40]!r} is not a model name")
+        account = str(v.get("account_class", "subscription"))
+        if account not in ACCOUNT_CLASSES:
+            raise ValueError(f"variant {name}: account_class is one of {sorted(ACCOUNT_CLASSES)}")
+        out[str(name)] = {"runtime": runtime, "provider": provider, "model": model,
+                          "account_class": account}
+    return out
+
+
 def parse_spec(body: Mapping, seq: int) -> SwarmSpec | Refusal:
     """A signed spec's body as a :class:`SwarmSpec`. Unknown keys, ill-typed
     values or names are refused, never guessed."""
@@ -146,6 +189,12 @@ def parse_spec(body: Mapping, seq: int) -> SwarmSpec | Refusal:
                 open_prs=_int(raw.get("open_prs", 0), f"lane {name} open_prs", MAX_REPLICAS),
                 open_prs_per_agent=_int(raw.get("open_prs_per_agent", 1),
                                         f"lane {name} open_prs_per_agent", 100))
+        variants = _variants(body.get("variants"))
+        if variants:
+            for lane in lanes.values():
+                missing = set(lane.replicas) - set(variants)
+                if missing:
+                    raise ValueError(f"lane {lane.name}: no variant {sorted(missing)}")
         template = body.get("template")
         if not isinstance(template, Mapping) or not _NAME.match(str(template.get("id", ""))) \
                 or not str(template.get("version", "")):
@@ -173,7 +222,7 @@ def parse_spec(body: Mapping, seq: int) -> SwarmSpec | Refusal:
             usd_total=_num(budgets.get("usd_total", 0), "usd_total"),
             usd_per_hour=_num(budgets.get("usd_per_hour", 0), "usd_per_hour"),
             lifetime={k: _int(v, f"lifetime {k}", 10**9) for k, v in lifetime.items()},
-            route_mode=route_mode, probe_rate=probe_rate)
+            route_mode=route_mode, probe_rate=probe_rate, variants=variants)
     except (ValueError, TypeError) as exc:
         return Refusal(f"not a swarm spec: {exc}")
 

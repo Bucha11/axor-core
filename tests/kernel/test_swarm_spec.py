@@ -116,3 +116,41 @@ def test_m1_two_lanes_never_name_the_same_slot() -> None:
     rnd = reconcile(sw.effective(sw.parse_spec(spec, 1)), [], [Host("h", "laptops", 9)], 0.0)
     names = [e["slot"] for e in rnd.events]
     assert len(names) == len(set(names)) == 2
+
+
+MIX = {**SPEC, "lanes": {"answers": {"replicas": {"claude": 4, "gpt": 3, "qwen": 3}}},
+       "variants": {"claude": {"runtime": "claude-code", "provider": "anthropic",
+                               "model": "claude-sonnet-5-5"},
+                    "gpt": {"runtime": "codex", "provider": "openai", "model": "gpt-5"},
+                    "qwen": {"runtime": "qwen-code", "provider": "openrouter",
+                             "account_class": "api"}}}
+
+
+def test_h1_variants_say_what_runs_and_the_lane_names_only_declared_ones() -> None:
+    spec = sw.parse_spec(MIX, 1)
+    assert isinstance(spec, sw.SwarmSpec)
+    assert spec.variants["claude"] == {"runtime": "claude-code", "provider": "anthropic",
+                                       "model": "claude-sonnet-5-5",
+                                       "account_class": "subscription"}
+    assert spec.variants["qwen"]["account_class"] == "api"
+    undeclared = {**MIX, "lanes": {"answers": {"replicas": {"claude": 1, "llama": 1}}}}
+    assert "no variant" in sw.parse_spec(undeclared, 1).reason
+
+
+@pytest.mark.parametrize("variant", [
+    {"runtime": "codex", "provider": "anthropic"},                 # H2: not in the matrix
+    {"runtime": "pi", "provider": "openai"},
+    {"runtime": "claude-code", "provider": "anthropic", "account_class": "shared"},
+    {"runtime": "claude-code", "provider": "anthropic", "model": "x y"},
+    {"runtime": "claude-code", "provider": "anthropic", "key": "sk-…"},
+])
+def test_h2_a_variant_outside_the_runtime_provider_matrix_is_refused(variant) -> None:
+    bad = {**MIX, "variants": {**MIX["variants"], "claude": variant}}
+    assert isinstance(sw.parse_spec(bad, 1), Refusal)
+
+
+def test_h1_scale_down_by_variant_leaves_the_others() -> None:
+    eff = sw.effective(sw.parse_spec(MIX, 3))
+    down = sw.apply_command(eff, _cmd("scale_down", {"lane": "answers"},
+                                      {"replicas": {"gpt": 1}}))
+    assert down.lanes["answers"].replicas == {"claude": 4, "gpt": 1, "qwen": 3}

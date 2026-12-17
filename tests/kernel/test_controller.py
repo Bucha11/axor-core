@@ -133,3 +133,20 @@ def test_m3_an_older_attempt_still_reporting_is_fenced_whatever_the_order() -> N
     two = reconcile(_eff(), [a2, a1], HOSTS, now=1.0)
     assert _kinds(one) == _kinds(two)
     assert ("slot_fence", "answers/default/0", 1, None) in _kinds(one)
+
+
+def test_h1_a_lane_mix_starts_exactly_its_counts_labelled_with_what_runs() -> None:
+    mix = {**SPEC, "lanes": {"answers": {"replicas": {"claude": 2, "gpt": 1}}},
+           "variants": {"claude": {"runtime": "claude-code", "provider": "anthropic"},
+                        "gpt": {"runtime": "codex", "provider": "openai", "model": "gpt-5"}}}
+    hosts = [Host("h1", "laptops", 10)]
+    rnd = reconcile(_eff(mix), [], hosts, now=0.0)
+    labels = [e["labels"] for e in rnd.events]
+    assert sorted(lb["variant"] for lb in labels) == ["claude", "claude", "gpt"]
+    gpt = next(lb for lb in labels if lb["variant"] == "gpt")
+    assert (gpt["runtime"], gpt["provider"], gpt["model"], gpt["account_class"]) == \
+        ("codex", "openai", "gpt-5", "subscription")
+    assert reconcile(_eff(mix), [], hosts, now=0.0).events == rnd.events    # replay
+    eff = sw.apply_command(_eff(mix), _cmd("pause", {"provider": "openai"}, "p1"))
+    assert [e["labels"]["variant"] for e in reconcile(eff, [], hosts, now=0.0).events] == \
+        ["claude", "claude"]
