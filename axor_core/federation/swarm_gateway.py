@@ -32,8 +32,10 @@ from axor_core.federation import ladder as ld
 from axor_core.federation import org as fo
 from axor_core.federation import swarm_card as sc
 from axor_core.federation.signing import Ed25519Signer
+from axor_core.kernel.assignment import FENCED
 from axor_core.kernel.messaging import EDGE_PEER, evaluate_message_send
 from axor_core.kernel.swarm import SwarmSpec
+from axor_core.node.assignment import AssignmentBook
 from axor_core.node.messaging import MessageEnvelope
 from axor_core.policy.gates import GateDecision
 from axor_core.taint.causal_root import CausalRoot
@@ -49,6 +51,7 @@ class InboundTask:
     assignment: Assignment
     text: object
     verdict: ld.InboundVerdict     # verdict.root is what the lane registers
+    origin: Assignment             # the peer's own assignment, which replies name
 
 
 def _refused(reason: str) -> GateDecision:
@@ -65,6 +68,15 @@ class SwarmGateway:
         self._expires: dict[str, float] = {}
         self._attempts: dict[tuple[str, str], int] = {}
         self._seen: set[tuple[str, str]] = set()
+        # the tasks we sent to peers: cancel fences them on our side (F3, F4)
+        self.trace: list = []
+        self.book = AssignmentBook()
+        self._sent: dict[str, str] = {}      # our task id -> the peer it went to
+        self.book.bind(self.trace, spec.swarm)
+
+    @property
+    def swarm(self) -> str:
+        return self._spec.swarm
 
     def open(self, peer: str, signed_card: Any, *, now: float,
              transport: str = "native") -> ld.ChannelGrant:
@@ -119,7 +131,7 @@ class SwarmGateway:
         assignment = Assignment(task_id=f"{peer}:{env.assignment.task_id}",
                                 attempt=self._attempts[key], epoch=self._epoch,
                                 parent_id=f"{PEER_PREFIX}{peer}")
-        return InboundTask(peer, lane, assignment, env.value, verdict)
+        return InboundTask(peer, lane, assignment, env.value, verdict, env.assignment)
 
     def outbound(self, from_lane: str, to: str, value: object, root: CausalRoot, *,
                  now: float,
@@ -149,9 +161,47 @@ class SwarmGateway:
         env = MessageEnvelope(
             msg_id=f"msg_{uuid.uuid4().hex[:12]}", from_node=self._spec.swarm,
             to_node=f"{peer}/{lane}", edge_kind=EDGE_PEER, value=value, root=root,
-            assignment=Assignment(task_id=f"t_{uuid.uuid4().hex[:12]}", attempt=1,
-                                  epoch=self._epoch, parent_id=self._spec.swarm),
+            assignment=self.book.begin(f"t_{uuid.uuid4().hex}"),
             message_class=message_class)
+        self._sent[env.assignment.task_id] = peer
+        return self._sign(env)
+
+    def reply(self, task: InboundTask, value: object,
+              root: CausalRoot) -> MessageEnvelope | GateDecision:
+        """Our answer to a task a peer sent us (accepted, status, an update,
+        the result), naming the peer's own assignment. It goes back only to
+        that peer, so the task's own taint may ride along; a sensitive value
+        still does not leave."""
+        if root.sensitive:
+            return _refused("a sensitive value does not leave for a peer (confidentiality floor)")
+        return self._sign(MessageEnvelope(
+            msg_id=f"msg_{uuid.uuid4().hex[:12]}", from_node=self._spec.swarm,
+            to_node=task.peer, edge_kind=EDGE_PEER, value=value, root=root,
+            assignment=task.origin))
+
+    def accept_reply(self, env: MessageEnvelope, *,
+                     now: float) -> tuple[object, ld.InboundVerdict] | GateDecision:
+        """A peer's answer to a task we sent it: from the peer we sent it to,
+        signed by its declared key, for an attempt we have not fenced. The value
+        comes through the ladder like any value from a peer."""
+        peer = env.from_node
+        declared = self._spec.peers.get(peer)
+        a = env.assignment
+        if declared is None or env.to_node != self._spec.swarm:
+            return _refused(f"a reply from {peer!r} to {env.to_node!r} is not ours to take")
+        if declared["public_key"] and not self._signed_by(env, declared["public_key"]):
+            return _refused(f"reply from {peer!r} is not signed by its declared key")
+        state = self.book.state(a.task_id) if a is not None else None
+        if a is None or state is None or self._sent.get(a.task_id) != peer:
+            return _refused(f"a reply names no task we sent to {peer!r}")
+        if state.status == FENCED:
+            return _refused(f"task {a.task_id!r} was fenced on our side")
+        if a != state.assignment:
+            return _refused(f"a reply names an attempt of {a.task_id!r} we did not send")
+        verdict = ld.receive_foreign(False, self._declaration(peer, now), self._assertion(env))
+        return env.value, verdict
+
+    def _sign(self, env: MessageEnvelope) -> MessageEnvelope:
         return replace(env, signature=self._signer.sign(env.signed_payload()),
                        algorithm=self._signer.algorithm)
 

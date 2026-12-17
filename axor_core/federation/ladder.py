@@ -221,6 +221,10 @@ def establish_channel(
     if transport == "mcp" and level == L2:
         level = L1
         evidence.append("mcp_transport_pinned_l1")
+    if transport == "a2a" and level == L2:
+        # the external A2A adapter (plan F3) never carries L2 assertions
+        level = L1
+        evidence.append("external_a2a_pinned_l1")
 
     attested = False
     config_hash: str | None = None
