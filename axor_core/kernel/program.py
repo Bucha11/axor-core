@@ -30,6 +30,7 @@ version is the only way to raise the ceiling or change the route.
 """
 from __future__ import annotations
 
+import dataclasses
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -41,13 +42,13 @@ from axor_core.kernel import swarm as sw
 _ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 _BODY_KEYS = frozenset({"kind", "org", "doc_id", "seq", "issued_at", "not_after", "namespace",
                         "scope", "program", "route", "ceiling", "workstreams", "members"})
-_PROGRAM_KEYS = frozenset({"id", "feature", "repo"})
+_PROGRAM_KEYS = frozenset({"id", "feature", "repo", "gateway"})
 _CEILING_EXTRA = frozenset({"egress", "protected_paths", "sandbox", "cross_member_review",
                             "cross_family_review"})
 _STREAM_KEYS = frozenset({"paths", "interfaces", "gates", "members", "fallback_member"})
 _MEMBER_KEYS = frozenset({"operator", "mode", "workstreams", "caps", "gate", "lease_hours"})
 _CAP_KEYS = frozenset({"max_replicas_total", "max_sessions", "usd_per_hour"})
-_HOST = re.compile(r"[a-z0-9][a-z0-9.-]{0,252}|\*\.[a-z0-9][a-z0-9.-]{0,250}")
+_HOST = sw._HOST
 MAX_ITEMS = 256
 DEFAULT_LEASE_HOURS = 8
 
@@ -94,6 +95,10 @@ class Program:
     ceiling: ProgramCeiling
     workstreams: Mapping[str, Workstream]
     members: Mapping[str, Member]
+    # the program gateway's federation key and endpoint: members declare it as
+    # their peer (it sends them assignments, PG8)
+    gateway_key: str = ""
+    gateway_endpoint: str = ""
 
     @property
     def integration_branch(self) -> str:
@@ -183,6 +188,12 @@ def parse_program(body: Mapping) -> Program | Refusal:
         feature = p.get("feature", "")
         if not isinstance(feature, str):
             raise TypeError("program feature is text")
+        gw = _keys(p.get("gateway", {}), frozenset({"key", "endpoint"}), "program gateway")
+        if gw.get("key") is not None and not (isinstance(gw["key"], str)
+                                              and sw._HEX_KEY.match(gw["key"])):
+            raise ValueError("program gateway key is an ed25519 public key (hex)")
+        if not isinstance(gw.get("endpoint", ""), str):
+            raise TypeError("program gateway endpoint is a URL")
         if body.get("doc_id") != f"program/{pid}":
             raise ValueError(f"a program's doc_id is program/{pid}")
         if body.get("namespace") != f"program/{pid}":
@@ -248,7 +259,9 @@ def parse_program(body: Mapping) -> Program | Refusal:
                                      "do not")
         return Program(id=pid, seq=seq, feature=feature[:1000], repo=repo, route=route,
                        ceiling=_ceiling(body.get("ceiling", {})),
-                       workstreams=streams, members=members)
+                       workstreams=streams, members=members,
+                       gateway_key=str(gw.get("key") or ""),
+                       gateway_endpoint=str(gw.get("endpoint", ""))[:500])
     except (ValueError, TypeError, KeyError, AttributeError) as exc:
         return Refusal(f"not a program: {exc}")
 
@@ -271,3 +284,66 @@ def program_from(statement: Mapping, authority: object) -> Program | Refusal:
         return Refusal(f"the program owner of {authority.namespace} does not set "
                        f"program/{got.id}")
     return got
+
+
+# ── PG2: membership ──────────────────────────────────────────────────────────
+
+def member_ceiling(program: Program, member: Member) -> sw.Ceiling:
+    """The caps a member's swarm runs its program work under: the program's
+    ceiling, lowered by the member's own caps. Applied over the member's spec
+    (:func:`swarm.cap`), it narrows at once when a new program version
+    narrows, and widens nothing until the member signs a spec that uses it."""
+    c = program.ceiling.swarm
+    total = member.caps.get("max_replicas_total")
+    rate = member.caps.get("usd_per_hour")
+    return dataclasses.replace(
+        c,
+        max_replicas_total=_lower(c.max_replicas_total, None if total is None else int(total)),
+        usd_per_hour=_lower(c.usd_per_hour, rate))
+
+
+def _lower(a, b):
+    return b if a is None else a if b is None else min(a, b)
+
+
+def fits(spec: sw.SwarmSpec, program: Program, member: Member) -> list[str]:
+    """Every way the member's ``spec`` exceeds what the program allows it,
+    key by key (empty: it fits). Joining is refused with this list."""
+    out: list[str] = []
+    ceiling = program.ceiling
+    caps = member_ceiling(program, member)
+    for host in spec.egress:
+        if not _host_allowed(host, ceiling.egress):
+            out.append(f"egress {host} is outside the program's")
+    restricted = any(a is not None for a in (caps.runtimes, caps.providers,
+                                             caps.account_classes))
+    used = {v for lane in spec.lanes.values() for v in lane.replicas}
+    for name in sorted(used - set(spec.variants)):
+        if restricted:
+            out.append(f"variant {name} does not say what runs; the program allows only some")
+    for name, v in spec.variants.items():
+        for key, allowed in (("runtime", caps.runtimes), ("provider", caps.providers),
+                             ("account_class", caps.account_classes)):
+            if allowed is not None and v.get(key) not in allowed:
+                out.append(f"variant {name}: {key} {v.get(key)} is not the program's")
+    total = 0
+    for lane in spec.lanes.values():
+        n = sum(lane.replicas.values())
+        total += n
+        if caps.max_replicas_per_lane is not None and n > caps.max_replicas_per_lane:
+            out.append(f"lane {lane.name}: {n} replicas, over {caps.max_replicas_per_lane}")
+    if caps.max_replicas_total is not None and total > caps.max_replicas_total:
+        out.append(f"{total} replicas in all, over {caps.max_replicas_total}")
+    if caps.usd_per_hour is not None and spec.usd_per_hour > caps.usd_per_hour:
+        out.append(f"usd_per_hour {spec.usd_per_hour:g}, over {caps.usd_per_hour:g}")
+    if caps.usd_total is not None and spec.usd_total > caps.usd_total:
+        out.append(f"usd_total {spec.usd_total:g}, over {caps.usd_total:g}")
+    if member.mode != "a":
+        out.append("a member swarm joins in mode a; mode b is a contribution grant")
+    return out
+
+
+def _host_allowed(host: str, allowed: frozenset[str]) -> bool:
+    return host in allowed or any(
+        a.startswith("*.") and (host.endswith(a[1:]) and not host.startswith("*."))
+        for a in allowed)

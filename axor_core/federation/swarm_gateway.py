@@ -69,6 +69,7 @@ class SwarmGateway:
     def __init__(self, spec: SwarmSpec, private_hex: str, *, epoch: int = 1,
                  org: op.OrgContext | None = None) -> None:
         self._spec = spec
+        self._peers: dict[str, Mapping] = dict(spec.peers)
         self._org = org
         self._standing: dict[str, str] = {}   # F8: peer -> intra | org_peer
         self._signer = Ed25519Signer(bytes.fromhex(private_hex))
@@ -89,15 +90,26 @@ class SwarmGateway:
     def swarm(self) -> str:
         return self._spec.swarm
 
+    def add_peer(self, peer: str, declared: Mapping) -> None:
+        """Declare a peer after the spec (a program's admitted member, PG2):
+        the same shape as the spec's ``peers`` entries."""
+        self._peers[peer] = dict(declared)
+        self.close(peer)
+
+    def remove_peer(self, peer: str) -> None:
+        """Undeclare a peer: nothing from it is taken, nothing goes to it."""
+        self._peers.pop(peer, None)
+        self.close(peer)
+
     def open(self, peer: str, signed_card: Any, *, now: float, transport: str = "native",
              chain: Sequence[Mapping] | None = None) -> ld.ChannelGrant:
         """Open (or re-open) the channel to ``peer`` on its card. With our
         org (F8) and the peer's certificate ``chain``, a peer of our org is
         intra or an attested L2 org peer whatever level the spec declared."""
-        grant = sc.channel(signed_card, peer, self._spec.peers, now=now, transport=transport)
+        grant = sc.channel(signed_card, peer, self._peers, now=now, transport=transport)
         self._standing.pop(peer, None)
-        if peer in self._spec.peers:
-            key = self._spec.peers[peer]["public_key"]
+        if peer in self._peers:
+            key = self._peers[peer]["public_key"]
             if (self._org is not None and chain is not None and key
                     and transport == "native" and "card_failed_l0" not in grant.evidence):
                 got = op.standing(self._org, chain, key, int(now))
@@ -139,7 +151,7 @@ class SwarmGateway:
     def inbound(self, env: MessageEnvelope, *, now: float) -> InboundTask | GateDecision:
         """An envelope from a peer: a task for one of our entry lanes."""
         peer = env.from_node
-        declared = self._spec.peers.get(peer)
+        declared = self._peers.get(peer)
         if declared is None:
             return _refused(f"{peer!r} is not a peer of this swarm (undeclared = refused)")
         swarm, _, lane = env.to_node.partition("/")
@@ -170,7 +182,7 @@ class SwarmGateway:
         """An agent's ``send_message`` to ``peer:<swarm>/<lane>``: a new task,
         or with ``task_id`` the next attempt at one we sent before (F4)."""
         peer, _, lane = to.removeprefix(PEER_PREFIX).partition("/")
-        declared = self._spec.peers.get(peer)
+        declared = self._peers.get(peer)
         if not to.startswith(PEER_PREFIX) or declared is None:
             return _refused(f"{to!r} is not a peer of this swarm")
         if from_lane not in declared["send_lanes"]:
@@ -238,7 +250,7 @@ class SwarmGateway:
         signed by its declared key, for an attempt we have not fenced. The value
         comes through the ladder like any value from a peer."""
         peer = env.from_node
-        declared = self._spec.peers.get(peer)
+        declared = self._peers.get(peer)
         a = env.assignment
         if declared is None or env.to_node != self._spec.swarm:
             return _refused(f"a reply from {peer!r} to {env.to_node!r} is not ours to take")
@@ -274,7 +286,7 @@ class SwarmGateway:
         """The value's root here: carried as is from an intra peer whose
         channel stands (labels are data), through the ladder otherwise."""
         if self._standing.get(peer) == op.INTRA and self._open_at(peer, now) \
-                and self._signed_by(env, self._spec.peers[peer]["public_key"]):
+                and self._signed_by(env, self._peers[peer]["public_key"]):
             root = fold_carried_root(env.root)
             return ld.InboundVerdict(root, root, op.INTRA, False, ("intra_labels_are_data",))
         return ld.receive_foreign(False, self._declaration(peer, now), self._assertion(env))
@@ -282,7 +294,7 @@ class SwarmGateway:
     def _declaration(self, peer: str, now: float) -> ld.PeerDeclaration:
         """The declared peer, at no more than its channel's level now: with no
         open channel, or a card that failed, it is L0."""
-        decl = sc.declaration(peer, self._spec.peers[peer])
+        decl = sc.declaration(peer, self._peers[peer])
         grant = self._channels.get(peer) if self._open_at(peer, now) else None
         level = grant.level if grant is not None else ld.L0
         return replace(decl, level=level,

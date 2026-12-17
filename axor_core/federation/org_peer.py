@@ -35,10 +35,10 @@ class OrgContext:
     promotions: Sequence[tuple[Mapping, Sequence[Mapping]]] = field(default_factory=tuple)
 
 
-def standing(org: OrgContext, chain: Sequence[Mapping], peer_key: str,
-             now: int) -> str | ko.Refusal:
-    """The org standing of the swarm whose certificate chain is ``chain`` and
-    whose federation key is ``peer_key``."""
+def swarm_operator(org: OrgContext, chain: Sequence[Mapping], peer_key: str,
+                   now: int) -> str | ko.Refusal:
+    """The namespace (``operator/<id>``) of the operator whose swarm has the
+    certificate chain ``chain`` and the federation key ``peer_key``."""
     try:
         got = ko.cert_valid(org.root, chain, now, org.crl, org.verify)
     except (TypeError, KeyError, ValueError, AttributeError) as e:
@@ -49,9 +49,19 @@ def standing(org: OrgContext, chain: Sequence[Mapping], peer_key: str,
         return ko.Refusal(f"a {got.role} certificate is not a swarm's")
     if chain[-1]["body"]["subject"].get("pubkey") != peer_key:
         return ko.Refusal("the certificate is for another key than the peer's")
-    if got.namespace == org.namespace:
+    return got.namespace
+
+
+def standing(org: OrgContext, chain: Sequence[Mapping], peer_key: str,
+             now: int) -> str | ko.Refusal:
+    """The org standing of the swarm whose certificate chain is ``chain`` and
+    whose federation key is ``peer_key``."""
+    namespace = swarm_operator(org, chain, peer_key, now)
+    if isinstance(namespace, ko.Refusal):
+        return namespace
+    if namespace == org.namespace:
         return INTRA
-    if any(_promotes(org, p, c, {org.namespace, got.namespace}, now)
+    if any(_promotes(org, p, c, {org.namespace, namespace}, now)
            for p, c in org.promotions):
         return INTRA
     return ORG_PEER

@@ -50,7 +50,8 @@ SELECTOR_KEYS = frozenset({"lane", "cohort", "template", "host", "slot", "varian
                            "runtime", "provider", "model"})
 _NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _SPEC_KEYS = frozenset({"swarm", "lanes", "template", "pools", "budgets", "flow",
-                        "lifetime", "route_mode", "probe_rate", "variants", "peers"})
+                        "lifetime", "route_mode", "probe_rate", "variants", "peers",
+                        "egress"})
 _LANE_KEYS = frozenset({"replicas", "focus", "open_prs", "open_prs_per_agent"})
 MAX_LANES = 256
 MAX_REPLICAS = 10_000
@@ -91,6 +92,8 @@ class SwarmSpec:
     variants: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
     # F1: the peer swarms it federates with; undeclared is L0
     peers: Mapping[str, Mapping] = field(default_factory=dict)
+    # PG2: the hosts its agents may reach beyond the forge (their sandbox's network)
+    egress: tuple[str, ...] = ()
 
 
 @dataclass
@@ -204,6 +207,16 @@ def _peers(raw: object, lanes: Mapping[str, Lane]) -> dict[str, dict]:
     return out
 
 
+_HOST = re.compile(r"[a-z0-9][a-z0-9.-]{0,252}|\*\.[a-z0-9][a-z0-9.-]{0,250}")
+
+
+def _egress(raw: object) -> tuple[str, ...]:
+    if not isinstance(raw, list) or len(raw) > MAX_LANES or not all(
+            isinstance(h, str) and _HOST.fullmatch(h) for h in raw):
+        raise ValueError("egress is a list of host names")
+    return tuple(sorted(set(raw)))
+
+
 def parse_spec(body: Mapping, seq: int) -> SwarmSpec | Refusal:
     """A signed spec's body as a :class:`SwarmSpec`. Unknown keys, ill-typed
     values or names are refused, never guessed."""
@@ -274,7 +287,7 @@ def parse_spec(body: Mapping, seq: int) -> SwarmSpec | Refusal:
             usd_per_hour=_num(budgets.get("usd_per_hour", 0), "usd_per_hour"),
             lifetime={k: _int(v, f"lifetime {k}", 10**9) for k, v in lifetime.items()},
             route_mode=route_mode, probe_rate=probe_rate, variants=variants,
-            peers=_peers(body.get("peers"), lanes))
+            peers=_peers(body.get("peers"), lanes), egress=_egress(body.get("egress", [])))
     except (ValueError, TypeError) as exc:
         return Refusal(f"not a swarm spec: {exc}")
 
