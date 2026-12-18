@@ -81,3 +81,32 @@ def test_a_fetch_the_line_or_its_shell_runs_is_still_one(cmd: str) -> None:
     n = _bash(cmd)
     assert n.operation == "network_request"
     assert n.target_kind == "external_url"
+
+
+
+@pytest.mark.parametrize("cmd", [
+    'curl -s -o /dev/null -w "%{http_code}\\n" --max-time 10 https://example.com/',
+    'date -u +%T; curl -sS -o /dev/null -w "before: %{http_code} %{time_total}s" https://example.com/x',
+    'for u in a b; do curl -so /dev/null --write-out="$u %{http_code}" "https://$u.example.com/"; done',
+    "curl -sI -o /dev/null https://example.com/",
+])
+def test_a_status_check_brings_none_of_the_remotes_text(cmd: str) -> None:
+    n = _bash(cmd)
+    # where it went still counts: only what came back is no web text
+    assert n.brings_content is False and n.destination_kind == "external_domain"
+    assert output_root("bash", n, untrusted_sources=frozenset(),
+                       sensitive_sources=frozenset()) is None
+
+
+@pytest.mark.parametrize("cmd", [
+    "curl -s https://example.com/",                                    # the body
+    'curl -s -o /dev/null -w "%{redirect_url}" https://example.com/',  # the remote's words
+    "curl -s -o /dev/null -D - https://example.com/",                  # its headers
+    'curl -s -o /dev/null -w "%{http_code}" https://a.example/; curl -s https://b.example/',
+    "curl -s -o out.html https://example.com/ && cat out.html",
+])
+def test_anything_more_than_a_status_still_reads_the_web(cmd: str) -> None:
+    n = _bash(cmd)
+    assert n.brings_content is True
+    assert output_root("bash", n, untrusted_sources=frozenset(),
+                       sensitive_sources=frozenset()) is not None

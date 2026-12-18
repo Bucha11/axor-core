@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.13.10 — 2026-12-18
+
+### Fixed
+
+- **A status check is not a web read.** `curl -s -o /dev/null -w '%{http_code}' URL` gives back its own numbers, none of the remote's text, yet its output was marked as web text and the session's later commands met the taint gate (a deploy after "is the site up?"). A shell line whose only network calls are curls with the body sent to `/dev/null`, printing at most numbers about the transfer, now brings no outside text (`NormalizedIntent.brings_content`). Where it went still counts (`destination_kind`); a body, headers (`-D`, `-i`, `-v`), a `-w` naming the remote's words (`%{redirect_url}`, `%{content_type}`), or another fetch on the line still read the web.
+
 ## 0.13.9 — 2026-12-18
 
 ### Fixed

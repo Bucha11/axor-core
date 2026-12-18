@@ -35,6 +35,11 @@ class NormalizedIntent:
 
     data_flow: str          # none | local_to_local | local_to_external | external_to_shell
 
+    # False when what a network call answers is none of the remote's text: a
+    # status check (`curl -s -o /dev/null -w '%{http_code}' URL`) gives back
+    # its own numbers. Where it went still counts (destination_kind).
+    brings_content: bool = True
+
     # axor-sentinel fields — populated by ReputationEnricher; default 0.0 (unknown)
     target_resource_reputation: float = 0.0
     target_container_reputation: float = 0.0
