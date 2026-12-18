@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.13.9 — 2026-12-18
+
+### Fixed
+
+- **A script's text in triple quotes is not a fetch.** An edit script given to `python3 -` whose old or new text names an address (a help string saying `http://host:port`) was read as a network request, and its output marked as outside text, so the session's later compound lines met the carrier gate. Triple-quoted text in a heredoc script is now data; the script's own code (`urlopen('https://…')`) still counts.
+
 ## 0.13.8 — 2026-12-17
 
 ### Fixed
