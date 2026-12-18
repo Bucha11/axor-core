@@ -56,6 +56,9 @@ def _bash(cmd: str) -> NormalizedIntent:
     'git add a && git commit -q -m "fix x\n\nSee: https://example.com/s/1"',
     "git commit -q -F - <<'EOF'\nfix x\n\nSee: https://example.com/s/1\nEOF",
     "git tag -a v1 -m 'notes: https://example.com/r'",
+    # an edit script's old and new text: a help string naming an address
+    "python3 - <<'EOF'\ns = open('cli.py').read()\n"
+    "s = s.replace('''old''', '''p.add_argument('--url', help='the gateway, http://host:port')''')\nEOF",
 ])
 def test_a_url_in_text_a_heredoc_writes_to_a_file_is_no_fetch(cmd: str) -> None:
     n = _bash(cmd)
@@ -71,6 +74,8 @@ def test_a_url_in_text_a_heredoc_writes_to_a_file_is_no_fetch(cmd: str) -> None:
     "cat > f.txt <<EOF\nhi\nEOF\ncurl -s https://example.com/x",
     'git commit -m "$(curl -s https://example.com/x)"',
     'git commit -m "x" && curl -s https://example.com/x',
+    # a script's own code, not its quoted text
+    "python3 - <<'EOF'\nimport urllib.request\nurllib.request.urlopen('https://example.com/x')\nEOF",
 ])
 def test_a_fetch_the_line_or_its_shell_runs_is_still_one(cmd: str) -> None:
     n = _bash(cmd)

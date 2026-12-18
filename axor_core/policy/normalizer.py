@@ -129,6 +129,9 @@ def _heredocs(cmd: str) -> tuple[str, list[tuple[str, str]]]:
     return "\n".join(shell), bodies
 
 
+_TRIPLE_QUOTED = re.compile("(?s)'''.*?'''|\"\"\".*?\"\"\"")
+
+
 def _without_written_text(cmd: str) -> str:
     """The shell line and the heredocs it runs, without the text a heredoc only
     writes or prints (`cat > page.svg <<EOF` … a URL in the markup)."""
@@ -136,7 +139,9 @@ def _without_written_text(cmd: str) -> str:
     # a message that runs something (`-m "$(curl …)"`) stays
     shell = _GIT_MESSAGE.sub(lambda m: m.group(0) if "$(" in m.group(2) or "`" in m.group(2)
                              else m.group(1) + '""', shell)
-    return "\n".join([shell, *(b for p, b in bodies
+    # a script's text in triple quotes (an edit script's old and new text, a
+    # help string naming http://host:port) is data, not a fetch
+    return "\n".join([shell, *(_TRIPLE_QUOTED.sub("''", b) for p, b in bodies
                                if p.removeprefix(_PRINTS) not in _WRITES_TEXT | {"git"})])
 
 
