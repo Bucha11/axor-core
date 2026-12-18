@@ -98,8 +98,25 @@ _TO_FILE = re.compile(r"(?<![<>&\d])>{1,2}\s*[^\s&|;>]")
 _PRINTS = "prints:"
 # a commit's or a tag's message: text git keeps, a URL in it fetches nothing
 _GIT_MESSAGE = re.compile(
-    r"""(\bgit\b[^\n;&|]*?\s(?:commit|tag)\b[^\n;&|]*?\s(?:-m|--message)(?:=|\s+))"""
+    r"""(\bgit\b[^\n;&|]*?\s(?:commit|tag)\b[^\n;&|]*?\s(?:-[a-zA-Z]*m|--message)(?:=|\s+))"""
     r"""("(?:[^"\\]|\\.)*"|'[^']*')""")
+
+
+# a variable given a quoted text, a command of its own (`T=$'\n\nSee: https://…'`)
+_TEXT_VARIABLE = re.compile(
+    r"""(?m)(^|;|&&)([ \t]*)([A-Za-z_]\w*)="""
+    r"""(\$'(?:[^'\\]|\\.)*'|'[^']*'|"(?:[^"\\]|\\.)*")(?=[ \t]*(?:$|;|&&))""")
+
+
+# `git fetch`, `git -C dir fetch -q`: git's own transfer, as `git pull` is — not
+# a program that prints a page. An address on the line still counts.
+_GIT_FETCH = re.compile(r"\bgit(?:\s+-[cC]\s+\S+|\s+--?[\w-]+(?:=\S+)?)*\s+fetch\b", re.I)
+_FETCH_WORDS = ("curl ", "wget ", "fetch ", "http://", "https://")
+
+
+def _names_a_fetch(text: str) -> bool:
+    text = _GIT_FETCH.sub("git", text.lower())
+    return any(kw in text for kw in _FETCH_WORDS)
 
 
 def _heredocs(cmd: str) -> tuple[str, list[tuple[str, str]]]:
@@ -136,9 +153,17 @@ def _without_written_text(cmd: str) -> str:
     """The shell line and the heredocs it runs, without the text a heredoc only
     writes or prints (`cat > page.svg <<EOF` … a URL in the markup)."""
     shell, bodies = _heredocs(cmd)
-    # a message that runs something (`-m "$(curl …)"`) stays
-    shell = _GIT_MESSAGE.sub(lambda m: m.group(0) if "$(" in m.group(2) or "`" in m.group(2)
-                             else m.group(1) + '""', shell)
+    messages: list[str] = []
+
+    def message(m: re.Match[str]) -> str:
+        # a message that runs something (`-m "$(curl …)"`) stays
+        if "$(" in m.group(2) or "`" in m.group(2):
+            return m.group(0)
+        messages.append(m.group(2))
+        return m.group(1) + '""'
+
+    shell = _GIT_MESSAGE.sub(message, shell)
+    shell = _without_message_variables(shell, messages, [b for _, b in bodies])
     # a script's text in triple quotes (an edit script's old and new text, a
     # help string naming http://host:port) is data, not a fetch
     return "\n".join([shell, *(_TRIPLE_QUOTED.sub("''", b) for p, b in bodies
@@ -217,6 +242,24 @@ def _without_status_checks(cmd: str) -> str:
     """The shell line without its status-only curls (`_status_only_curl`)."""
     parts = _SHELL_PARTS.split(cmd)
     return "\n".join(p for p in parts if not _status_only_curl(p.strip()))
+
+
+def _without_message_variables(shell: str, messages: list[str], bodies: list[str]) -> str:
+    """The shell line without the text of a variable used in git's messages
+    and nowhere else (`T=$'…https://…'; git commit -m "Fix$T"`): it is the
+    message's text. Named anywhere else (`curl $T`), it stays."""
+    rest = "\n".join([_TEXT_VARIABLE.sub(r"\1", shell), *bodies])
+
+    def assigned(m: re.Match[str]) -> str:
+        name = re.compile(rf"(?<!\w){m.group(3)}(?!\w)")
+        used = re.compile(rf"\$(?:{m.group(3)}(?!\w)|\{{{m.group(3)}\}})")
+        others = [a.group(4) for a in _TEXT_VARIABLE.finditer(shell)]
+        if ("$(" in m.group(4) or "`" in m.group(4) or not any(map(used.search, messages))
+                or name.search(rest) or any(map(used.search, others))):
+            return m.group(0)
+        return f"{m.group(1)}{m.group(2)}{m.group(3)}=''"
+
+    return _TEXT_VARIABLE.sub(assigned, shell)
 
 
 def _without_text_to_files(cmd: str) -> str:
@@ -378,8 +421,7 @@ class IntentNormalizer:
         # consequence axis escalate it (content-blind, structural).
         if _power_state(cmd):
             return "power_state_change"
-        if any(kw in _without_written_text(cmd)
-               for kw in ("curl ", "wget ", "fetch ", "http://", "https://")):
+        if _names_a_fetch(_without_written_text(cmd)):
             return "network_request"
         if any(kw in cmd for kw in ("pip install", "npm install", "cargo build", "gem install")):
             return "package_install"
@@ -559,9 +601,7 @@ class IntentNormalizer:
             return True
         rest = _without_status_checks(
             _without_written_text(str(args.get("command", args.get("cmd", "")))))
-        if any(kw in rest.lower() for kw in ("curl ", "wget ", "fetch ", "http://", "https://")):
-            return True
-        return False
+        return _names_a_fetch(rest)
 
     def _update_state(
         self, tool: str, args: dict, operation: str, target_kind: str, provenance: str,
