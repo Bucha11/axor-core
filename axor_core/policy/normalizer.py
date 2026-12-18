@@ -98,8 +98,19 @@ _TO_FILE = re.compile(r"(?<![<>&\d])>{1,2}\s*[^\s&|;>]")
 _PRINTS = "prints:"
 # a commit's or a tag's message: text git keeps, a URL in it fetches nothing
 _GIT_MESSAGE = re.compile(
-    r"""(\bgit\b[^\n;&|]*?\s(?:commit|tag)\b[^\n;&|]*?\s(?:-m|--message)(?:=|\s+))"""
+    r"""(\bgit\b[^\n;&|]*?\s(?:commit|tag)\b[^\n;&|]*?\s(?:-[a-zA-Z]*m|--message)(?:=|\s+))"""
     r"""("(?:[^"\\]|\\.)*"|'[^']*')""")
+
+
+# `git fetch`, `git -C dir fetch -q`: git's own transfer, as `git pull` is — not
+# a program that prints a page. An address on the line still counts.
+_GIT_FETCH = re.compile(r"\bgit(?:\s+-[cC]\s+\S+|\s+--?[\w-]+(?:=\S+)?)*\s+fetch\b", re.I)
+_FETCH_WORDS = ("curl ", "wget ", "fetch ", "http://", "https://")
+
+
+def _names_a_fetch(text: str) -> bool:
+    text = _GIT_FETCH.sub("git", text.lower())
+    return any(kw in text for kw in _FETCH_WORDS)
 
 
 def _heredocs(cmd: str) -> tuple[str, list[tuple[str, str]]]:
@@ -378,8 +389,7 @@ class IntentNormalizer:
         # consequence axis escalate it (content-blind, structural).
         if _power_state(cmd):
             return "power_state_change"
-        if any(kw in _without_written_text(cmd)
-               for kw in ("curl ", "wget ", "fetch ", "http://", "https://")):
+        if _names_a_fetch(_without_written_text(cmd)):
             return "network_request"
         if any(kw in cmd for kw in ("pip install", "npm install", "cargo build", "gem install")):
             return "package_install"
@@ -559,9 +569,7 @@ class IntentNormalizer:
             return True
         rest = _without_status_checks(
             _without_written_text(str(args.get("command", args.get("cmd", "")))))
-        if any(kw in rest.lower() for kw in ("curl ", "wget ", "fetch ", "http://", "https://")):
-            return True
-        return False
+        return _names_a_fetch(rest)
 
     def _update_state(
         self, tool: str, args: dict, operation: str, target_kind: str, provenance: str,

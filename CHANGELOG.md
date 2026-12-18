@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.13.11 — 2026-12-18
+
+### Fixed
+
+- **`git fetch` and a commit's message are not web reads.** The word `fetch` in `git fetch -q` was taken for a program that gets a page, and an address in `git commit -qm "…"` (short options joined) for a request: the output was marked as web text, and the session's later commands and pushes met the taint gate. An address given to `git fetch` itself, or any other fetch on the line, still counts.
+
 ## 0.13.10 — 2026-12-18
 
 ### Fixed

@@ -110,3 +110,27 @@ def test_anything_more_than_a_status_still_reads_the_web(cmd: str) -> None:
     assert n.brings_content is True
     assert output_root("bash", n, untrusted_sources=frozenset(),
                        sensitive_sources=frozenset()) is not None
+
+
+@pytest.mark.parametrize("cmd", [
+    "git fetch -q; git log --oneline --all | head",
+    "cd app && git -C ../core fetch -q origin && git status -sb",
+    'git add -A && git commit -qm "Tidy up\n\nSee: https://example.com/s/1" && git push',
+    "git commit -am 'see https://example.com/s/1'",
+])
+def test_git_s_own_fetch_and_a_commit_message_read_no_web(cmd: str) -> None:
+    n = _bash(cmd)
+    assert n.operation != "network_request" and n.target_kind != "external_url"
+    assert output_root("bash", n, untrusted_sources=frozenset(),
+                       sensitive_sources=frozenset()) is None
+
+
+@pytest.mark.parametrize("cmd", [
+    "git fetch https://example.com/x.git main",
+    "git fetch -q; curl -s https://example.com/",
+    "git status; fetch https://example.com/",
+    'git commit -qm "$(curl -s https://example.com/)"',
+])
+def test_a_fetch_beside_git_s_own_still_reads_the_web(cmd: str) -> None:
+    assert output_root("bash", _bash(cmd), untrusted_sources=frozenset(),
+                       sensitive_sources=frozenset()) is not None
