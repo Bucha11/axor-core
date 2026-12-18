@@ -237,3 +237,20 @@ def test_an_unknown_field_or_an_unsafe_integer_refuses_the_route() -> None:
     for bad in (typo, {**body, "version": 2**80}):
         got = kr.pin({"kind": "route", "route": bad}, run.route(bugfix())[1], "r", "b0")
         assert isinstance(got, ko.Refusal)
+
+
+@pytest.mark.parametrize("reached,believes,on_course,verdict", [
+    (True, True, True, "progress"), (False, True, True, "belief_gap"),
+    (True, False, True, "context_lag"), (False, False, True, "not_yet"),
+    (True, True, False, "off_course"), (False, False, False, "off_course"),
+    (True, None, None, "progress"), (False, None, None, "not_yet")])
+def test_c4_the_gate_verdict_sets_the_world_against_the_agent_s_context(
+        reached, believes, on_course, verdict):
+    assert kr.gate_verdict(reached, believes, on_course) == verdict
+
+
+def test_bind_puts_bound_values_in_and_refuses_an_unbound_one():
+    p = Predicate("tests_pass", {"command": "pytest {repro.test}", "weakening_ok": True})
+    got = kr.bind(p, {"repro.test": "tests/test_a.py::test_x"})
+    assert dict(got.args) == {"command": "pytest tests/test_a.py::test_x", "weakening_ok": True}
+    assert isinstance(kr.bind(p, {}), ko.Refusal)

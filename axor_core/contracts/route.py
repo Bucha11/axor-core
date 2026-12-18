@@ -19,7 +19,8 @@ shows (C2: a gate runner's signed result), never on a node's report.
   ``context``       questions for the expectation probes (C3). Held out: the
                     swarm sees the goals (:meth:`Route.goals`), never these.
   ``budget_calls``  the leg's tool-call budget; 0 = the run's.
-  ``max_attempts``  how many times the leg may be retried.
+  ``max_attempts``  how many of its heads may be refused before the leg waits for
+                    its owner (a new version starts the count again).
 
 The last gate is a human's: ``approved_by`` (C1a), a signed approval of the
 exact diff — every other gate comes before it. A route changes only by a new
@@ -88,7 +89,7 @@ class Gate:
     outputs: tuple[OutputSpec, ...] = ()
     context: tuple[str, ...] = ()
     budget_calls: int = 0
-    max_attempts: int = 1
+    max_attempts: int = 5
 
     def __post_init__(self) -> None:
         if not _ID.fullmatch(self.id):
@@ -164,7 +165,7 @@ class Route:
                                    if _keys(o, _OUT_KEYS)),
                      context=tuple(_is(q, str) for q in _is(g.get("context", []), list)),
                      budget_calls=_i(g.get("budget_calls", 0)),
-                     max_attempts=_i(g.get("max_attempts", 1)))
+                     max_attempts=_i(g.get("max_attempts", 5)))
                 for g in _is(body["gates"], list) if _keys(g, _GATE_KEYS)))
         except (KeyError, TypeError, AttributeError) as exc:
             raise ValueError(f"not a route: {type(exc).__name__} {exc}") from None

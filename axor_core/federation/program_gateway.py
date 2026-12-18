@@ -100,6 +100,7 @@ class ProgramGateway:
         self.members: dict[str, Admission] = {}
         self.legs: dict[str, Leg] = {}
         self.requests: dict[str, Any] = {}     # member -> the join it was admitted on
+        self.check = ""                        # the command the gate runs, told with each task
 
     def join(self, request: Any, *, now: int) -> Admission | JoinRefused:
         try:
@@ -306,6 +307,8 @@ class ProgramGateway:
         if not lanes:
             return JoinRefused((f"{member}'s swarm offers no lane for program work",))
         text = json.dumps({"program": self.program.id, "member": member, "workstream": ws.id,
+                           "feature": self.program.feature,
+                           **({"check": self.check} if self.check else {}),
                            "attempt": attempt, "paths": list(ws.paths),
                            "interfaces": list(ws.interfaces), "gates": list(ws.gates),
                            "branch": f"{self.program.integration_branch}-{member}/{ws.id}",

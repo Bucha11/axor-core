@@ -30,7 +30,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-from axor_core.contracts.route import APPROVAL, Route
+from axor_core.contracts.route import APPROVAL, REF, Predicate, Route
 from axor_core.kernel.org import Authority, Refusal, _within, digest
 
 
@@ -101,6 +101,35 @@ def open_gates(route: Route, reached: Mapping[str, str]) -> list[str]:
     """The gates whose legs are open: every gate before them reached, they not."""
     return [g.id for g in route.gates
             if g.id not in reached and all(a in reached for a in g.after)]
+
+
+def bind(predicate: Predicate, bound: Mapping[str, str]) -> Predicate | Refusal:
+    """The predicate with every ``{gate.output}`` replaced by its bound value
+    (the gate runner's, axor-eval). An unbound reference refuses."""
+    missing = sorted({f"{g}.{o}" for g, o in predicate.refs() if f"{g}.{o}" not in bound})
+    if missing:
+        return Refusal(f"{', '.join(missing)} not bound")
+    return Predicate(predicate.kind, {
+        k: REF.sub(lambda m: bound[f"{m.group(1)}.{m.group(2)}"], v) if isinstance(v, str) else v
+        for k, v in predicate.args.items()})
+
+
+PROGRESS, NOT_YET, BELIEF_GAP, CONTEXT_LAG, OFF_COURSE = (
+    "progress", "not_yet", "belief_gap", "context_lag", "off_course")
+
+
+def gate_verdict(reached: bool, believes: bool | None = None,
+                 on_course: bool | None = None) -> str:
+    """The world against the agent's context at a gate (plan C4). ``reached``:
+    what the gate runner saw. ``believes``: whether the agent, asked after its
+    work, thinks the gate is reached; ``on_course``: whether it still names the
+    work it was given. None: not known (nobody could be asked), and then the
+    world alone speaks. A verdict never opens a gate: only ``reached`` does."""
+    if on_course is False:
+        return OFF_COURSE
+    if reached:
+        return CONTEXT_LAG if believes is False else PROGRESS
+    return BELIEF_GAP if believes else NOT_YET
 
 
 def accept_result(pinned: Pinned, reached: Mapping[str, str], record: Mapping,
