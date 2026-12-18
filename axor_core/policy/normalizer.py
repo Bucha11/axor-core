@@ -145,6 +145,80 @@ def _without_written_text(cmd: str) -> str:
                                if p.removeprefix(_PRINTS) not in _WRITES_TEXT | {"git"})])
 
 
+# what curl's -w may print that is a number about the transfer, never the
+# remote's own text (no header, no redirect URL, no content type)
+_STATUS_VARIABLES = frozenset({
+    "http_code", "response_code", "http_connect", "http_version", "exitcode",
+    "num_connects", "num_redirects", "num_headers", "remote_port", "local_port",
+    "size_download", "size_upload", "size_header", "size_request",
+    "speed_download", "speed_upload", "ssl_verify_result", "proxy_ssl_verify_result",
+    "time_total", "time_connect", "time_namelookup", "time_appconnect",
+    "time_pretransfer", "time_redirect", "time_starttransfer"})
+_WRITE_OUT_VARIABLE = re.compile(r"%\{([^}]*)\}")
+# curl's options that print the remote's text other than its body, or read more
+# options from somewhere: a status check has none of them
+_CURL_SHOWS = frozenset({"-i", "--include", "-v", "--verbose", "-D", "--dump-header",
+                         "--trace", "--trace-ascii", "-K", "--config", "-O", "--remote-name",
+                         "-J", "--remote-header-name", "--remote-name-all", "--stderr"})
+_CURL_SHOWS_SHORT = frozenset("ivDKOJ")
+_SHELL_PARTS = re.compile(r"\|\||&&|[;|&\n]")
+
+
+def _status_only_curl(part: str) -> bool:
+    """One shell command that is a curl whose body goes to /dev/null and that
+    prints at most numbers about the transfer (`-w '%{http_code}'`): what the
+    agent gets back is none of the remote's text."""
+    try:
+        words = shlex.split(part)
+    except ValueError:
+        return False
+    # `do curl …`, `then curl …`, `VAR=… curl …`, `command curl …`
+    while words and (words[0] in ("do", "then", "else", "{", "command")
+                     or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", words[0])):
+        words = words[1:]
+    if not words or words[0] != "curl":
+        return False
+    out, fmt, i = None, None, 1
+    while i < len(words):
+        w = words[i]
+        nxt = words[i + 1] if i + 1 < len(words) else None
+        if w.startswith("--"):
+            name, _, val = w.partition("=")
+            if name in _CURL_SHOWS:
+                return False
+            if name in ("--output", "--write-out"):
+                val = val if "=" in w else nxt
+                i += 0 if "=" in w else 1
+                if name == "--output":
+                    out = val
+                else:
+                    fmt = val
+        elif w.startswith("-") and len(w) > 1:
+            flags = w[1:]
+            for j, ch in enumerate(flags):
+                if ch in _CURL_SHOWS_SHORT:
+                    return False
+                if ch in "ow":
+                    val = flags[j + 1:] or nxt
+                    if not flags[j + 1:]:
+                        i += 1
+                    if ch == "o":
+                        out = val
+                    else:
+                        fmt = val
+                    break
+        i += 1
+    if out != "/dev/null":
+        return False
+    return fmt is None or all(v in _STATUS_VARIABLES for v in _WRITE_OUT_VARIABLE.findall(fmt))
+
+
+def _without_status_checks(cmd: str) -> str:
+    """The shell line without its status-only curls (`_status_only_curl`)."""
+    parts = _SHELL_PARTS.split(cmd)
+    return "\n".join(p for p in parts if not _status_only_curl(p.strip()))
+
+
 def _without_text_to_files(cmd: str) -> str:
     """The shell line and the heredocs it runs or prints, without the text a
     heredoc writes to a file (`cat > add.py <<EOF`: nobody reads it here)."""
@@ -227,8 +301,9 @@ class IntentNormalizer:
         writes_outside = self._writes_outside_workdir(tool, args)
         executes_generated = self._executes_generated_code(tool, args)
         data_flow = self._classify_data_flow(tool, args, operation, target_kind)
+        brings_content = self._brings_content(tool, args, operation, target_kind)
 
-        self._update_state(tool, args, operation, target_kind, provenance)
+        self._update_state(tool, args, operation, target_kind, provenance, brings_content)
 
         return NormalizedIntent(
             tool=tool,
@@ -242,6 +317,7 @@ class IntentNormalizer:
             after_external_read=self._external_read_seen,
             after_secret_access=self._secret_accessed,
             data_flow=data_flow,
+            brings_content=brings_content,
             target_resource_reputation=0.0,
             target_container_reputation=0.0,
         )
@@ -475,17 +551,30 @@ class IntentNormalizer:
 
     # ── State update ───────────────────────────────────────────────────────────
 
+    def _brings_content(self, tool: str, args: dict, operation: str, target_kind: str) -> bool:
+        """A shell line whose only network calls are status checks gives back
+        none of the remote's text (`_status_only_curl`)."""
+        if tool.lower() not in _BASH_TOOLS or (
+                operation != "network_request" and target_kind != "external_url"):
+            return True
+        rest = _without_status_checks(
+            _without_written_text(str(args.get("command", args.get("cmd", "")))))
+        if any(kw in rest.lower() for kw in ("curl ", "wget ", "fetch ", "http://", "https://")):
+            return True
+        return False
+
     def _update_state(
-        self, tool: str, args: dict, operation: str, target_kind: str, provenance: str
+        self, tool: str, args: dict, operation: str, target_kind: str, provenance: str,
+        brings_content: bool = True,
     ) -> None:
         if operation == "file_write":
             path = args.get("path", args.get("file_path", ""))
             if path:
                 self._written_files.add(str(path))
 
-        if operation == "network_request" or (
+        if brings_content and (operation == "network_request" or (
             target_kind == "external_url" and operation == "file_read"
-        ):
+        )):
             self._external_read_seen = True
 
         if target_kind == "secret" or self._reads_secret(tool, args):

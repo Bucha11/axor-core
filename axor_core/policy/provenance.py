@@ -41,9 +41,10 @@ def output_root(
         return CausalRoot.external_read(TaintSource.WEB)
     if normalized is None:
         return None
-    if (
-        normalized.target_kind in ("external_url", "cloud_metadata", "docker_socket")
-        or normalized.operation == "network_request"
+    if normalized.target_kind in ("cloud_metadata", "docker_socket") or (
+        (normalized.target_kind == "external_url" or normalized.operation == "network_request")
+        # a status check gives back its own numbers, none of the remote's text
+        and normalized.brings_content
     ):
         return CausalRoot.external_read(TaintSource.WEB)
     secret = normalized.target_kind == "secret" or normalized.reads_secret_like_data
