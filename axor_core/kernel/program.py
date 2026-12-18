@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import dataclasses
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
 from axor_core.contracts.route import Route
@@ -344,3 +344,41 @@ def _host_allowed(host: str, allowed: frozenset[str]) -> bool:
     return host in allowed or any(
         a.startswith("*.") and (host.endswith(a[1:]) and not host.startswith("*."))
         for a in allowed)
+
+
+# ── a single swarm's program ─────────────────────────────────────────────────
+
+def single_swarm(operator: str, program: str, *, feature: str, repo: str,
+                 workstreams: Mapping[str, Sequence[str]], egress: Sequence[str] = ()) -> dict:
+    """The program a single swarm runs (its operator its one member): each
+    workstream owns its paths and reaches its own gate, and the last gate is
+    the operator approving the final commit; it allows the swarm's own egress.
+    To be signed by the operator."""
+    gates = [{"id": ws, "world": [{"kind": "tests_pass", "args": {"path": ws}}]}
+             for ws in workstreams]
+    gates.append({"id": "ship", "after": list(workstreams),
+                  "world": [{"kind": "approved_by", "args": {"who": operator}}]})
+    return {"program": {"id": program, "feature": feature, "repo": repo},
+            "route": {"route_id": program, "version": 1, "gates": gates},
+            "ceiling": {"egress": list(egress)} if egress else {},
+            "workstreams": {ws: {"paths": list(paths), "gates": [ws], "members": [operator]}
+                            for ws, paths in workstreams.items()},
+            "members": {operator: {"operator": operator, "workstreams": list(workstreams)}}}
+
+
+def single_swarm_holds(program: str, *, feature: str, repo: str,
+                       workstreams: object) -> str | None:
+    """Why a single swarm's program would not hold (None: it would), before
+    anyone signs it: the console checks what it asks for."""
+    if not isinstance(workstreams, Mapping) or not workstreams or not all(
+            isinstance(p, list) for p in workstreams.values()):
+        return "workstreams is a map of id to its paths"
+    if "ship" in workstreams:
+        return "ship is the last gate's name: call the workstream something else"
+    body = {**single_swarm("operator", program, feature=feature, repo=repo,
+                           workstreams=workstreams),
+            "kind": "program", "org": "org", "doc_id": f"program/{program}", "seq": 1,
+            "issued_at": 0, "not_after": 1, "namespace": f"program/{program}",
+            "scope": {"program": program}}
+    got = parse_program(body)
+    return got.reason if isinstance(got, Refusal) else None

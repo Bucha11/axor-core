@@ -143,3 +143,21 @@ def test_pg1_a_single_swarm_is_a_program_of_one_member_with_no_fallback() -> Non
     got = pg.parse_program(one)
     assert isinstance(got, pg.Program), got
     assert got.workstreams["api"].fallback_member == ""
+
+
+def test_pg1_the_console_s_single_swarm_program_holds_and_a_bad_one_says_why() -> None:
+    ws = {"api": ["server/**"], "ui": ["web/**"]}
+    assert pg.single_swarm_holds("auth", feature="SSO", repo="acme/app", workstreams=ws) is None
+    body = pg.single_swarm("ada", "auth", feature="SSO", repo="acme/app", workstreams=ws)
+    assert body["members"] == {"ada": {"operator": "ada", "workstreams": ["api", "ui"]}}
+    assert [g["id"] for g in body["route"]["gates"]] == ["api", "ui", "ship"]
+    assert "repo" in pg.single_swarm_holds("auth", feature="", repo="nope", workstreams=ws)
+    assert pg.single_swarm_holds("auth", feature="", repo="a/b", workstreams={"api": []})
+    assert "ship" in pg.single_swarm_holds("auth", feature="", repo="a/b",
+                                           workstreams={"ship": ["x/**"]})
+    with_egress = pg.single_swarm("ada", "auth", feature="", repo="a/b", workstreams=ws,
+                                  egress=["pypi.org"])
+    assert pg.parse_program({**body, **with_egress, "kind": "program", "org": "o",
+                             "doc_id": "program/auth", "seq": 1, "issued_at": 0,
+                             "not_after": 1, "namespace": "program/auth",
+                             "scope": {"program": "auth"}}).ceiling.egress == {"pypi.org"}
