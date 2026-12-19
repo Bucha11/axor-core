@@ -71,6 +71,7 @@ class _Task:
     status: str = "running"
     updates: list[dict] = field(default_factory=list)
     result: dict | None = None
+    envelope: dict = field(default_factory=dict)     # as the peer signed it
 
 
 class PeerTaskServer:
@@ -107,6 +108,21 @@ class PeerTaskServer:
         with self._lock:
             return self._tasks[(task.peer, task.origin.task_id)].status == "cancelled"
 
+    def envelope(self, task: InboundTask) -> dict:
+        """The peer's signed envelope the task came in, to keep across a restart."""
+        with self._lock:
+            return self._tasks[(task.peer, task.origin.task_id)].envelope
+
+    def resume(self, envelope: Mapping) -> InboundTask | GateDecision:
+        """A task taken before a restart, from its kept envelope: checked as
+        when it came, and answered about again. Not handed to a lane: it was."""
+        env = envelope_from_dict(envelope)
+        with self._lock:
+            got = self._gw.inbound(env, now=self._clock())
+            if not isinstance(got, GateDecision):
+                self._tasks[(got.peer, got.origin.task_id)] = _Task(got, envelope=dict(envelope))
+        return got
+
     def update(self, task: InboundTask, value: object, root: CausalRoot) -> None:
         env = self._signed(task, {"kind": "update", "body": value}, root)
         with self._lock:
@@ -137,7 +153,7 @@ class PeerTaskServer:
                 got = self._gw.inbound(env, now=self._clock())
                 if isinstance(got, GateDecision):
                     return 403, {"refused": got.reason}
-                self._tasks[(got.peer, got.origin.task_id)] = _Task(got)
+                self._tasks[(got.peer, got.origin.task_id)] = _Task(got, envelope=body)
             self._on_task(got)
             return 200, self._signed(got, {"kind": "accepted"}, CausalRoot.constant())
         if method == "GET" and path == "/card" and self._card is not None:
