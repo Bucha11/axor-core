@@ -306,9 +306,12 @@ class ProgramGateway:
         lanes = self.gateway.entry_lanes(swarm)
         if not lanes:
             return JoinRefused((f"{member}'s swarm offers no lane for program work",))
+        # for the member's host to ask after the work: the questions, no answer
+        asks = [c.question for g in ws.gates for c in self.program.route.gate(g).context]
         text = json.dumps({"program": self.program.id, "member": member, "workstream": ws.id,
                            "feature": self.program.feature,
                            **({"check": self.check} if self.check else {}),
+                           **({"asks": asks} if asks else {}),
                            "attempt": attempt, "paths": list(ws.paths),
                            "interfaces": list(ws.interfaces), "gates": list(ws.gates),
                            "branch": f"{self.program.integration_branch}-{member}/{ws.id}",

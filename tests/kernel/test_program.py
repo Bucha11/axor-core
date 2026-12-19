@@ -174,3 +174,22 @@ def test_pg1_a_single_swarm_s_workstreams_may_wait_for_others() -> None:
     assert "each other" in pg.single_swarm_holds("auth", **say, after={"ui": ["ui"]})
     assert "nope" in pg.single_swarm_holds("auth", **say, after={"ui": ["nope"]})
     assert pg.single_swarm_holds("auth", **say, after={"ui": "api"})
+
+
+def test_pg1_a_workstream_s_own_checks_and_questions_are_signed_in_its_gate() -> None:
+    say = {"feature": "SSO", "repo": "a/b", "workstreams": {"api": ["server/**"]}}
+    held = {"checks": {"api": ["python -c 'assert 1'"]},
+            "asks": {"api": [{"q": "What is 1-1?", "a": "0"}]}}
+    assert pg.single_swarm_holds("auth", **say, **held) is None
+    gate = pg.single_swarm("ada", "auth", **say, **held)["route"]["gates"][0]
+    assert gate["world"][1]["args"] == {"path": "api", "check": "python -c 'assert 1'"}
+    assert gate["context"] == [{"q": "What is 1-1?", "a": "0"}]
+    for bad, said in (({"checks": {"api": ["echo 'x"]}}, "not a command"),
+                      ({"checks": {"api": "true"}}, "a list"),
+                      ({"checks": {"api": ["rm x\r\x1b[2K true"]}}, "one line"),
+                      ({"asks": {"api": [{"q": "a\nb", "a": "c"}]}}, "one line"),
+                      ({"checks": {"ui": ["true"]}}, "no workstream"),
+                      ({"asks": {"api": [{"q": "?"}]}}, "'a'"),
+                      ({"asks": {"api": [{"q": "?", "a": " "}]}}, "expected answer"),
+                      ({"feature": "x" * 4001}, "4000")):
+        assert said in (pg.single_swarm_holds("auth", **{**say, **bad}) or ""), bad

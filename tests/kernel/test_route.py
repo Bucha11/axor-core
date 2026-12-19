@@ -6,7 +6,7 @@ import pytest
 
 pytest.importorskip("cryptography")
 
-from axor_core.contracts.route import Gate, OutputSpec, Predicate, Route  # noqa: E402
+from axor_core.contracts.route import Ask, Gate, OutputSpec, Predicate, Route  # noqa: E402
 from axor_core.federation import org as fo  # noqa: E402
 from axor_core.kernel import org as ko  # noqa: E402
 from axor_core.kernel import route as kr  # noqa: E402
@@ -16,7 +16,7 @@ from tests.kernel.test_org import NOW, ORG, Org  # noqa: E402
 def bugfix(version: int = 1, budget: int = 50) -> Route:
     return Route("fix-42", version, (
         Gate("failing", (Predicate("test_fails_at_base", {"test": "{failing.test}"}),),
-             outputs=(OutputSpec("test", "test"),), context=("which test reproduces it?",),
+             outputs=(OutputSpec("test", "test"),), context=(Ask("which test reproduces it?", "tests/t.py::t"),),
              budget_calls=budget),
         Gate("green", (Predicate("tests_pass", {"also": "{failing.test}"}),),
              after=("failing",)),

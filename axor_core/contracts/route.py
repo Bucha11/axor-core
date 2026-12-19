@@ -16,8 +16,9 @@ shows (C2: a gate runner's signed result), never on a node's report.
   ``outputs``       what this gate brings into being (a regression test, a new
                     file): the node names it when it reports, the world
                     predicate checks it, and later gates refer to it.
-  ``context``       questions for the expectation probes (C3). Held out: the
-                    swarm sees the goals (:meth:`Route.goals`), never these.
+  ``context``       questions for the expectation probe (C3), each with the
+                    answer its owner expects. Held out: the gate's author is
+                    asked after its work, and never shown them before.
   ``budget_calls``  the leg's tool-call budget; 0 = the run's.
   ``max_attempts``  how many of its heads may be refused before the leg waits for
                     its owner (a new version starts the count again).
@@ -81,13 +82,26 @@ class OutputSpec:
             raise ValueError(f"output kind must be one of {OUTPUT_KINDS}, got {self.kind!r}")
 
 
+@dataclass(frozen=True)
+class Ask:
+    question: str
+    answer: str
+
+    def __post_init__(self) -> None:
+        if not self.question.strip() or not self.answer.strip() or \
+                max(len(self.question), len(self.answer)) > 500 or \
+                not (self.question + self.answer).isprintable():
+            raise ValueError("a question and its expected answer are one line each, "
+                             "1 to 500 characters")
+
+
 @dataclass(frozen=True, eq=False)
 class Gate:
     id: str
     world: tuple[Predicate, ...]
     after: tuple[str, ...] = ()
     outputs: tuple[OutputSpec, ...] = ()
-    context: tuple[str, ...] = ()
+    context: tuple[Ask, ...] = ()
     budget_calls: int = 0
     max_attempts: int = 5
 
@@ -163,7 +177,9 @@ class Route:
                      outputs=tuple(OutputSpec(_is(o["name"], str), _is(o.get("kind", "path"), str))
                                    for o in _is(g.get("outputs", []), list)
                                    if _keys(o, _OUT_KEYS)),
-                     context=tuple(_is(q, str) for q in _is(g.get("context", []), list)),
+                     context=tuple(Ask(_is(q["q"], str), _is(q["a"], str))
+                                   for q in _is(g.get("context", []), list)
+                                   if _keys(q, _ASK_KEYS)),
                      budget_calls=_i(g.get("budget_calls", 0)),
                      max_attempts=_i(g.get("max_attempts", 5)))
                 for g in _is(body["gates"], list) if _keys(g, _GATE_KEYS)))
@@ -200,6 +216,7 @@ _GATE_KEYS = frozenset({"id", "after", "world", "outputs", "context", "budget_ca
                         "max_attempts"})
 _PRED_KEYS = frozenset({"kind", "args"})
 _OUT_KEYS = frozenset({"name", "kind"})
+_ASK_KEYS = frozenset({"q", "a"})
 
 
 def _gate_body(g: Gate) -> dict:
@@ -207,4 +224,4 @@ def _gate_body(g: Gate) -> dict:
             "world": [{"kind": p.kind, "args": dict(p.args)} for p in g.world],
             "outputs": [{"name": o.name, "kind": o.kind} for o in g.outputs],
             "budget_calls": g.budget_calls, "max_attempts": g.max_attempts,
-            "context": list(g.context)}
+            "context": [{"q": c.question, "a": c.answer} for c in g.context]}

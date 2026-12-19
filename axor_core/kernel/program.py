@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import dataclasses
 import re
+import shlex
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from graphlib import CycleError, TopologicalSorter
@@ -51,6 +52,7 @@ _MEMBER_KEYS = frozenset({"operator", "mode", "workstreams", "caps", "gate", "le
 _CAP_KEYS = frozenset({"max_replicas_total", "max_sessions", "usd_per_hour"})
 _HOST = sw._HOST
 MAX_ITEMS = 256
+MAX_FEATURE = 4000
 DEFAULT_LEASE_HOURS = 8
 
 
@@ -183,8 +185,8 @@ def parse_program(body: Mapping) -> Program | Refusal:
                                                          repo):
             raise ValueError("program repo is owner/name")
         feature = p.get("feature", "")
-        if not isinstance(feature, str):
-            raise TypeError("program feature is text")
+        if not isinstance(feature, str) or len(feature) > MAX_FEATURE:
+            raise ValueError(f"program feature is text, at most {MAX_FEATURE} characters")
         gw = _keys(p.get("gateway", {}), frozenset({"key", "endpoint"}), "program gateway")
         if gw.get("key") is not None and not (isinstance(gw["key"], str)
                                               and sw._HEX_KEY.match(gw["key"])):
@@ -257,7 +259,7 @@ def parse_program(body: Mapping) -> Program | Refusal:
                 if ws.id not in members[mid].workstreams:
                     raise ValueError(f"workstream {ws.id} names {mid}, whose workstreams "
                                      "do not")
-        return Program(id=pid, seq=seq, feature=feature[:1000], repo=repo, route=route,
+        return Program(id=pid, seq=seq, feature=feature, repo=repo, route=route,
                        ceiling=_ceiling(body.get("ceiling", {})),
                        workstreams=streams, members=members)
     except (ValueError, TypeError, KeyError, AttributeError) as exc:
@@ -351,15 +353,23 @@ def _host_allowed(host: str, allowed: frozenset[str]) -> bool:
 
 def single_swarm(operator: str, program: str, *, feature: str, repo: str,
                  workstreams: Mapping[str, Sequence[str]], egress: Sequence[str] = (),
-                 after: Mapping[str, Sequence[str]] | None = None) -> dict:
+                 after: Mapping[str, Sequence[str]] | None = None,
+                 checks: Mapping[str, Sequence[str]] | None = None,
+                 asks: Mapping[str, Sequence[Mapping]] | None = None) -> dict:
     """The program a single swarm runs (its operator its one member): each
     workstream owns its paths and reaches its own gate, and the last gate is
     the operator approving the final commit; it allows the swarm's own egress.
     ``after``: workstream -> the ones merged before it starts (ValueError when
-    they wait in a circle). To be signed by the operator."""
+    they wait in a circle). ``checks``: workstream -> commands its gate runs
+    beside the program's check; ``asks``: workstream -> the ``{q, a}`` its
+    author is asked after the work. Both held out from the author. To be
+    signed by the operator."""
     after = {ws: list((after or {}).get(ws, ())) for ws in workstreams}
     gates = [{"id": ws, **({"after": after[ws]} if after[ws] else {}),
-              "world": [{"kind": "tests_pass", "args": {"path": ws}}]}
+              "world": [{"kind": "tests_pass", "args": {"path": ws}},
+                        *({"kind": "tests_pass", "args": {"path": ws, "check": c}}
+                          for c in (checks or {}).get(ws, ()))],
+              **({"context": [dict(q) for q in asks[ws]]} if (asks or {}).get(ws) else {})}
              for ws in TopologicalSorter(after).static_order() if ws in after]
     gates.append({"id": "ship", "after": list(workstreams),
                   "world": [{"kind": "approved_by", "args": {"who": operator}}]})
@@ -372,7 +382,8 @@ def single_swarm(operator: str, program: str, *, feature: str, repo: str,
 
 
 def single_swarm_holds(program: str, *, feature: str, repo: str,
-                       workstreams: object, after: object = None) -> str | None:
+                       workstreams: object, after: object = None, checks: object = None,
+                       asks: object = None) -> str | None:
     """Why a single swarm's program would not hold (None: it would), before
     anyone signs it: the console checks what it asks for."""
     if not isinstance(workstreams, Mapping) or not workstreams or not all(
@@ -380,16 +391,27 @@ def single_swarm_holds(program: str, *, feature: str, repo: str,
         return "workstreams is a map of id to its paths"
     if "ship" in workstreams:
         return "ship is the last gate's name: call the workstream something else"
-    after = {} if after is None else after
-    if not isinstance(after, Mapping) or not all(isinstance(a, list) for a in after.values()):
-        return "after is a map of workstream to the workstreams before it"
-    for ws, before in after.items():
-        unknown = [w for w in (ws, *before) if not isinstance(w, str) or w not in workstreams]
+    for what, said, typ in (("after", after, str), ("checks", checks, str),
+                            ("asks", asks, Mapping)):
+        if said is None:
+            continue
+        if not isinstance(said, Mapping) or not all(
+                isinstance(v, list) and all(isinstance(x, typ) for x in v) for v in said.values()):
+            return f"{what} is a map of workstream to a list"
+        unknown = [w for w in (*said, *(x for v in said.values() for x in v if what == "after"))
+                   if w not in workstreams]
         if unknown:
-            return f"after: no workstream {unknown[0]!r}"
+            return f"{what}: no workstream {unknown[0]!r}"
+    for check in (c for v in (checks or {}).values() for c in v):
+        try:
+            if not shlex.split(check) or not check.isprintable():
+                return "a check is a command on one line"
+        except ValueError as exc:
+            return f"check {check!r} is not a command: {exc}"
     try:
         single = single_swarm("operator", program, feature=feature, repo=repo,
-                              workstreams=workstreams, after=after)
+                              workstreams=workstreams, after=after, checks=checks,
+                              asks=asks)
     except CycleError as exc:
         return f"workstreams wait for each other: {' -> '.join(exc.args[1])}"
     body = {**single,
