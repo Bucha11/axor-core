@@ -34,6 +34,7 @@ import dataclasses
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from graphlib import CycleError, TopologicalSorter
 
 from axor_core.contracts.route import Route
 from axor_core.kernel import org as ko
@@ -349,13 +350,17 @@ def _host_allowed(host: str, allowed: frozenset[str]) -> bool:
 # ── a single swarm's program ─────────────────────────────────────────────────
 
 def single_swarm(operator: str, program: str, *, feature: str, repo: str,
-                 workstreams: Mapping[str, Sequence[str]], egress: Sequence[str] = ()) -> dict:
+                 workstreams: Mapping[str, Sequence[str]], egress: Sequence[str] = (),
+                 after: Mapping[str, Sequence[str]] | None = None) -> dict:
     """The program a single swarm runs (its operator its one member): each
     workstream owns its paths and reaches its own gate, and the last gate is
     the operator approving the final commit; it allows the swarm's own egress.
-    To be signed by the operator."""
-    gates = [{"id": ws, "world": [{"kind": "tests_pass", "args": {"path": ws}}]}
-             for ws in workstreams]
+    ``after``: workstream -> the ones merged before it starts (ValueError when
+    they wait in a circle). To be signed by the operator."""
+    after = {ws: list((after or {}).get(ws, ())) for ws in workstreams}
+    gates = [{"id": ws, **({"after": after[ws]} if after[ws] else {}),
+              "world": [{"kind": "tests_pass", "args": {"path": ws}}]}
+             for ws in TopologicalSorter(after).static_order() if ws in after]
     gates.append({"id": "ship", "after": list(workstreams),
                   "world": [{"kind": "approved_by", "args": {"who": operator}}]})
     return {"program": {"id": program, "feature": feature, "repo": repo},
@@ -367,7 +372,7 @@ def single_swarm(operator: str, program: str, *, feature: str, repo: str,
 
 
 def single_swarm_holds(program: str, *, feature: str, repo: str,
-                       workstreams: object) -> str | None:
+                       workstreams: object, after: object = None) -> str | None:
     """Why a single swarm's program would not hold (None: it would), before
     anyone signs it: the console checks what it asks for."""
     if not isinstance(workstreams, Mapping) or not workstreams or not all(
@@ -375,8 +380,19 @@ def single_swarm_holds(program: str, *, feature: str, repo: str,
         return "workstreams is a map of id to its paths"
     if "ship" in workstreams:
         return "ship is the last gate's name: call the workstream something else"
-    body = {**single_swarm("operator", program, feature=feature, repo=repo,
-                           workstreams=workstreams),
+    after = {} if after is None else after
+    if not isinstance(after, Mapping) or not all(isinstance(a, list) for a in after.values()):
+        return "after is a map of workstream to the workstreams before it"
+    for ws, before in after.items():
+        unknown = [w for w in (ws, *before) if not isinstance(w, str) or w not in workstreams]
+        if unknown:
+            return f"after: no workstream {unknown[0]!r}"
+    try:
+        single = single_swarm("operator", program, feature=feature, repo=repo,
+                              workstreams=workstreams, after=after)
+    except CycleError as exc:
+        return f"workstreams wait for each other: {' -> '.join(exc.args[1])}"
+    body = {**single,
             "kind": "program", "org": "org", "doc_id": f"program/{program}", "seq": 1,
             "issued_at": 0, "not_after": 1, "namespace": f"program/{program}",
             "scope": {"program": program}}

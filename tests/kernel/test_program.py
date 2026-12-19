@@ -161,3 +161,16 @@ def test_pg1_the_console_s_single_swarm_program_holds_and_a_bad_one_says_why() -
                              "doc_id": "program/auth", "seq": 1, "issued_at": 0,
                              "not_after": 1, "namespace": "program/auth",
                              "scope": {"program": "auth"}}).ceiling.egress == {"pypi.org"}
+
+
+def test_pg1_a_single_swarm_s_workstreams_may_wait_for_others() -> None:
+    ws = {"ui": ["web/**"], "api": ["server/**"]}
+    say = {"feature": "SSO", "repo": "a/b", "workstreams": ws}
+    assert pg.single_swarm_holds("auth", **say, after={"ui": ["api"]}) is None
+    gates = pg.single_swarm("ada", "auth", **say, after={"ui": ["api"]})["route"]["gates"]
+    assert [(g["id"], g.get("after")) for g in gates] == [
+        ("api", None), ("ui", ["api"]), ("ship", ["ui", "api"])]
+    assert "each other" in pg.single_swarm_holds("auth", **say, after={"ui": ["api"], "api": ["ui"]})
+    assert "each other" in pg.single_swarm_holds("auth", **say, after={"ui": ["ui"]})
+    assert "nope" in pg.single_swarm_holds("auth", **say, after={"ui": ["nope"]})
+    assert pg.single_swarm_holds("auth", **say, after={"ui": "api"})
