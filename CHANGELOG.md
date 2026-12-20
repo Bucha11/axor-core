@@ -1,5 +1,78 @@
 # Changelog
 
+## 0.13.11 — 2026-12-18
+
+### Fixed
+
+- **`git fetch` and a commit's message are not web reads.** The word `fetch` in `git fetch -q` was taken for a program that gets a page, and an address in `git commit -qm "…"` (short options joined) for a request: the output was marked as web text, and the session's later commands and pushes met the taint gate. So is the text of a variable used in commit messages and nowhere else (`T=$'…https://…'; git commit -m "Fix$T"`). An address given to `git fetch` itself, or any other fetch on the line, still counts.
+
+## 0.13.10 — 2026-12-18
+
+### Fixed
+
+- **A status check is not a web read.** `curl -s -o /dev/null -w '%{http_code}' URL` gives back its own numbers, none of the remote's text, yet its output was marked as web text and the session's later commands met the taint gate (a deploy after "is the site up?"). A shell line whose only network calls are curls with the body sent to `/dev/null`, printing at most numbers about the transfer, now brings no outside text (`NormalizedIntent.brings_content`). Where it went still counts (`destination_kind`); a body, headers (`-D`, `-i`, `-v`), a `-w` naming the remote's words (`%{redirect_url}`, `%{content_type}`), or another fetch on the line still read the web.
+
+## 0.13.9 — 2026-12-18
+
+### Fixed
+
+- **A script's text in triple quotes is not a fetch.** An edit script given to `python3 -` whose old or new text names an address (a help string saying `http://host:port`) was read as a network request, and its output marked as outside text, so the session's later compound lines met the carrier gate. Triple-quoted text in a heredoc script is now data; the script's own code (`urlopen('https://…')`) still counts.
+
+## 0.13.8 — 2026-12-17
+
+### Fixed
+
+- **A heredoc `cat` prints is read for secrets again.** Since 0.13.6 the text of
+  any heredoc given to `cat`/`tee` was left out of the secret check, so
+  `cat <<EOF` with `$GITHUB_TOKEN` in it (expanded and printed) read no
+  secret. Only text written to a file (`cat > f <<EOF`) is left out now.
+- **A URL in a commit's message is no fetch.** `git commit -m "…"` and
+  `git tag -m` with a link in the message (or `git commit -F - <<EOF`) were
+  classified as network requests and tainted the session's context; a
+  message that runs something (`-m "$(curl …)"`) still counts.
+
+## 0.13.7 — 2026-12-17
+
+### Fixed
+
+- **A URL in text written to a file is no fetch.** `cat > page.svg <<EOF` with
+  `xmlns="http://www.w3.org/2000/svg"` in the markup (or a CSS `@import url(…)`)
+  was classified as a network request; its answer was registered as web text,
+  which in context-integrity mode tainted the session's whole context and sent
+  every later compound shell line to the carrier gate. The text a heredoc
+  gives `cat`/`tee` is left out of the network, target, destination and
+  provenance checks; a heredoc run by a shell, or piped on (`cat <<EOF | sh`),
+  still counts.
+
+## 0.13.6 — 2026-12-16
+
+### Fixed
+
+- **What a write answers is not outside text.** A write or edit of a file
+  outside the workdir registered its answer as an untrusted file read; in
+  context-integrity mode that tainted the session's whole context, and every
+  later compound shell line hit the carrier gate. A write to a secret file
+  still marks its answer sensitive.
+- **A word is not a power-off.** `halt`, `shutdown`, `reboot` … were matched as
+  substrings anywhere in a shell line, so a commit message ("halts merging") or
+  code given to python (`halt_merge_train`) made the call CATASTROPHIC. They are
+  now matched as words the line runs, in `sh -c "…"`, over `ssh` and in a
+  heredoc given to a shell; a line shlex cannot read is matched as before.
+- **Text a heredoc writes to a file reads no secret.** `cat > f <<EOF` with
+  prose saying "credentials" or "Secrets Manager" counted as reading a secret
+  file and armed the confidentiality floor. A heredoc given to `cat` or `tee`
+  is data; one given to python or a shell is still read.
+
+## 0.13.5 — 2026-12-16
+
+### Fixed
+
+- **A URL urllib cannot read no longer crashes the normalizer.** A shell line
+  holding a regex such as `https://[^"]+` raised `ValueError: Invalid IPv6 URL`
+  from `normalize`; a host that wraps the governor and lets a failed check
+  through then let the call go unchecked. Such a URL's host is unknown, so it
+  is now classified as an external one.
+
 ## 0.13.4 — 2026-12-15
 
 ### Added

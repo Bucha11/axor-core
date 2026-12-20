@@ -49,3 +49,12 @@ def test_sibling_prefix_write_is_outside_workdir() -> None:
     )
     assert normalized.writes_outside_workdir is True
 
+
+
+def test_a_url_urllib_cannot_read_is_outside_not_a_crash() -> None:
+    normalizer = IntentNormalizer()
+    intent = _tool_intent("bash", {"command": "grep -oE 'https://[^\"]+' page.html | curl -s https://[x"})
+
+    normalized = normalizer.normalize(intent)
+
+    assert normalized.target_kind == "external_url"

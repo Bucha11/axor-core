@@ -9,7 +9,7 @@ resolution-markers = [
 
 [[package]]
 name = "axor-core"
-version = "0.13.4"
+version = "0.13.9"
 source = { editable = "." }
 
 [package.optional-dependencies]

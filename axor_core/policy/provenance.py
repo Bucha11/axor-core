@@ -41,11 +41,18 @@ def output_root(
         return CausalRoot.external_read(TaintSource.WEB)
     if normalized is None:
         return None
-    if (
-        normalized.target_kind in ("external_url", "cloud_metadata", "docker_socket")
-        or normalized.operation == "network_request"
+    if normalized.target_kind in ("cloud_metadata", "docker_socket") or (
+        (normalized.target_kind == "external_url" or normalized.operation == "network_request")
+        # a status check gives back its own numbers, none of the remote's text
+        and normalized.brings_content
     ):
         return CausalRoot.external_read(TaintSource.WEB)
+    secret = normalized.target_kind == "secret" or normalized.reads_secret_like_data
+    if normalized.operation == "file_write" and not secret:
+        # what a write answers is the agent's own text ("File created", the
+        # edited lines): nothing from outside, wherever the file is. Where it
+        # may write is the write's own gate, not its output's provenance.
+        return None
     if (
         normalized.target_kind in ("secret", "system_path")
         or normalized.reads_secret_like_data

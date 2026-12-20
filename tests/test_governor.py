@@ -145,3 +145,14 @@ def test_output_root_of_says_what_register_output_registers():
     assert gov.output_root_of(web).is_tainted
     local = gov.evaluate("bash", {"command": "pytest -q"})
     assert gov.output_root_of(local) is None
+
+
+def test_what_a_write_outside_the_workdir_answers_is_not_outside_text():
+    """A write's answer is the agent's own text ("File created", the edited
+    lines): it does not taint the context, wherever the file is."""
+    gov = ToolCallGovernor(workdir="/work/repo")
+    for path in ("/tmp/notes.md", "/home/me/.claude/memory/note.md"):
+        wrote = gov.evaluate("write", {"path": path, "content": "a note"})
+        assert gov.output_root_of(wrote) is None, path
+    secret = gov.evaluate("edit", {"path": "/home/me/.ssh/config", "old": "a", "new": "b"})
+    assert gov.output_root_of(secret).is_tainted
