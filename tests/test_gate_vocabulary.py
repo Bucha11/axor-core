@@ -100,7 +100,10 @@ class TestTheStreamingPathNamesItsGateToo(unittest.TestCase):
     def _categories_passed_to_record_denial(self) -> set[str]:
         import re
 
-        source = (SOURCE_ROOT / "node" / "intent_loop.py").read_text()
+        source = "\n".join(
+            (SOURCE_ROOT / "node" / name).read_text()
+            for name in ("intent_loop.py", "dispatch.py")
+        )
         return set(re.findall(
             r"_(?:record_denial|deny)\([^)]*?envelope,\s*[\"'](\w+)[\"']", source, re.S,
         ))
