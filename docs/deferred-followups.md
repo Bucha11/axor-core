@@ -42,11 +42,11 @@ is the remaining structural debt.
    pull the genuinely loop-coupled degradation glue into a "telemetry" class — more
    indirection than cleanup. Revisit only if these grow.
 3. **DONE** — spawn now routes through the shared `carrier_gate` (see item 5).
-4. **DONE** — `_resolve_tool_intent` is a list of named steps (none over 100 lines);
-   spawn/message dispatch moved to `node/dispatch.py`, recording to
-   `node/loop_records.py` (both base classes of `IntentLoop`). The file went
-   2058→~1530 lines. Left as they were: `__init__` (234 lines, mostly the comments
-   on its fields) and `_run_inner` (148).
+4. **DONE** — `_resolve_tool_intent` is a list of named steps (none over 100 lines).
+   `IntentLoop` keeps the loop; its base classes hold the rest: `call_gates.py`,
+   `standing_gates.py`, `call_execution.py`, `dispatch.py`, `loop_records.py`. The file
+   went 2058→~530 lines. Left as it was: `__init__` (234 lines, mostly the comments on
+   its fields).
 
 **Guardrail (followed):** full suite + `lint-imports` + determinism sweep green
 after each extraction; no behaviour change mixed into the move commits.

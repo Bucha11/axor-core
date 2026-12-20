@@ -5,7 +5,7 @@ operand it was composed against: for every composition step the result is the
 MEET of the two inputs, per field. `tests/invariants/test_regime_lattice_laws.py`
 pins the order-theoretic laws for the fields it exercises; this module pins the
 field that escaped them — ``max_unattended_consequence``, the consequence gate's
-unattended ceiling (`node/intent_loop.py::_check_consequence`).
+unattended ceiling (`node/standing_gates.py::_check_consequence`).
 
 Both regressions here failed before the fix:
 

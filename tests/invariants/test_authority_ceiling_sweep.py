@@ -90,7 +90,7 @@ def _tool_policy_no_wider(res: ExecutionPolicy, ref: ExecutionPolicy) -> bool:
 
 def _paths_no_wider(res: ExecutionPolicy, ref: ExecutionPolicy) -> bool:
     """Empty means UNRESTRICTED everywhere it is consumed (the filesystem gate in
-    node/intent_loop, _restrict_allowed_paths, LeaseValidator.check_path_allowed),
+    node/standing_gates, _restrict_allowed_paths, LeaseValidator.check_path_allowed),
     so empty is the TOP of this order, never a deny-all sentinel."""
     r, b = tuple(res.allowed_paths or ()), tuple(ref.allowed_paths or ())
     if not b:

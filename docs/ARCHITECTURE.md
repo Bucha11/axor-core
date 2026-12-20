@@ -75,9 +75,12 @@ axor_core/
 ├── node/                  Governance boundary around executor
 │   ├── wrapper.py         GovernedNode — central primitive, wires all subsystems
 │   ├── envelope.py        EnvelopeBuilder — assembles ExecutionEnvelope
-│   ├── intent_loop.py     IntentLoop — stream interception, ToolResultBus, SpawnCallback,
-│   │                                   DegradationEngine pre-check + signal recording;
-│   │                                   delegates the structural gates to policy/gates.py
+│   ├── intent_loop.py     IntentLoop — stream interception, ToolResultBus, SpawnCallback, and
+│   │                                   the list of steps a tool call passes; its base classes:
+│   ├── call_gates.py      CallGates — those steps, in order; the structural gates are policy/gates.py's
+│   ├── standing_gates.py  StandingGates — capability and paths, consequence ceiling, degradation level,
+│   │                                   budget; asked again after an approval
+│   ├── call_execution.py  CallExecution — effect approval, claim of what a call spends, the run
 │   ├── dispatch.py        SpawnDispatch — IntentLoop's spawn_child and send_message paths
 │   ├── loop_records.py    LoopRecords — what IntentLoop only records: trace events, tokens, value taint
 │   ├── canonicalizer.py   IntentCanonicalizer — strips raw strings before any advisory/detection layer

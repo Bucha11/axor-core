@@ -102,7 +102,7 @@ class TestTheStreamingPathNamesItsGateToo(unittest.TestCase):
 
         source = "\n".join(
             (SOURCE_ROOT / "node" / name).read_text()
-            for name in ("intent_loop.py", "dispatch.py")
+            for name in ("intent_loop.py", "call_gates.py", "call_execution.py", "dispatch.py")
         )
         return set(re.findall(
             r"_(?:record_denial|deny)\([^)]*?envelope,\s*[\"'](\w+)[\"']", source, re.S,
