@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.13.12 — 2026-12-20
+
+### Fixed
+
+- **`cd` is followed line by line, in order.** `npx NAME` is the workspace's own tool when a folder the line goes into has it installed, but a `cd` at the start of a later line was not seen, and `cd ../../web` was read from the workdir, not from the `cd` before it: the project's own `npx tsc` counted as code fetched by name. A tool that is not installed, or a folder outside the workspace, still counts.
+
 ## 0.13.11 — 2026-12-18
 
 ### Fixed
