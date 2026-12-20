@@ -102,7 +102,7 @@ class TestTheStreamingPathNamesItsGateToo(unittest.TestCase):
 
         source = (SOURCE_ROOT / "node" / "intent_loop.py").read_text()
         return set(re.findall(
-            r"_record_denial\([^)]*?envelope,\s*[\"'](\w+)[\"']", source, re.S,
+            r"_(?:record_denial|deny)\([^)]*?envelope,\s*[\"'](\w+)[\"']", source, re.S,
         ))
 
     def test_every_denial_site_names_a_known_category(self) -> None:

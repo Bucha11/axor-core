@@ -164,6 +164,25 @@ DEFAULT_MAX_PARALLEL_CHILDREN = 8
 EscalationCallback = Callable[["ApprovalRequest"], Awaitable[bool]]
 
 
+# `_deny`'s default: the response names the category the denial was recorded under.
+_SAME_CATEGORY: Any = object()
+
+
+@dataclasses.dataclass
+class _ToolCall:
+    """State one tool call carries through the steps of `_resolve_tool_intent`."""
+    intent: Intent
+    tool_name: str
+    tool_args: Any
+    envelope: ExecutionEnvelope
+    decision: Any = None
+    pending_consumption: Any = None
+    normalized: NormalizedIntent | None = None
+    deferred_consequence: str | None = None
+    exec_args: Any = None
+    escalation_authorised: bool = False
+
+
 class IntentLoop:
     """
     Core of governed execution.
@@ -625,7 +644,66 @@ class IntentLoop:
             node_id=envelope.node_id,
             sequence=self._intent_sequence,
         )
+        call = _ToolCall(
+            intent=intent, tool_name=tool_name, tool_args=tool_args, envelope=envelope
+        )
 
+        # Each step either admits the call (None) or returns the denial.
+        for step in (
+            self._check_session_intent_cap,
+            self._check_contract_and_capability,
+            self._check_budget,
+            self._normalize_call,
+            self._check_tool_roles,
+            self._check_consequence_gate,
+            self._check_value_policies,
+            self._check_degradation,
+            self._check_data_flow_gates,
+            self._check_adjudicator,
+        ):
+            denied = step(call)
+            if denied is not None:
+                return denied
+
+        denied = await self._approve_effect(call)
+        if denied is not None:
+            return denied
+
+        denied = self._claim_and_commit(call)
+        if denied is not None:
+            return denied
+
+        return await self._execute_call(call)
+
+    def _deny(
+        self,
+        intent: Intent,
+        reason: str,
+        envelope: ExecutionEnvelope,
+        category: str | None,
+        *,
+        answer: Any = _SAME_CATEGORY,
+        signal: bool = True,
+        normalized: NormalizedIntent | None = None,
+    ) -> ResolvedIntent:
+        """Record a denial under `category`, build the response (naming `answer`,
+        by default the same category), signal degradation (unless `signal` is
+        off; `normalized` rides along when given) and return the ResolvedIntent."""
+        self._record_denial(intent, reason, envelope, category)
+        denial_resp = _make_denial_response(
+            reason, category if answer is _SAME_CATEGORY else answer
+        )
+        if signal:
+            self._record_degradation_signal(intent, denial_resp, normalized)
+        return ResolvedIntent(
+            intent=intent,
+            approved=False,
+            reason=reason,
+            result=denial_resp.to_tool_result(),
+        )
+
+    def _check_session_intent_cap(self, call: _ToolCall) -> ResolvedIntent | None:
+        intent, envelope, tool_name = call.intent, call.envelope, call.tool_name
         # Session-level intent cap (DoS guard). Opt-in; None = unlimited.
         if (
             self._max_intents_per_session is not None
@@ -641,6 +719,10 @@ class IntentLoop:
                 reason=reason,
                 result=_denial_result(tool_name, reason),
             )
+        return None
+
+    def _check_contract_and_capability(self, call: _ToolCall) -> ResolvedIntent | None:
+        tool_name, envelope = call.tool_name, call.envelope
 
         # Consumption contract FIRST: the call is put into the representation its
         # handler consumes (closed field set, declared defaults, declared numeric
@@ -648,19 +730,15 @@ class IntentLoop:
         # prepared set — the one every gate sees, the approval is bound to, and the
         # executor receives. A call that does not fit is refused outright.
         tool_args, contract_denial = consumption_gate(
-            tool_name, tool_args, self._field_contracts
+            tool_name, call.tool_args, self._field_contracts
         )
+        call.tool_args = tool_args
         if contract_denial is not None:
-            self._record_denial(intent, contract_denial.reason, envelope, contract_denial.category)
-            denial_resp = _make_denial_response(contract_denial.reason, contract_denial.category)
-            self._record_degradation_signal(intent, denial_resp)
-            return ResolvedIntent(
-                intent=intent,
-                approved=False,
-                reason=contract_denial.reason,
-                result=denial_resp.to_tool_result(),
+            return self._deny(
+                call.intent, contract_denial.reason, envelope, contract_denial.category
             )
-        intent = Intent(
+        intent = call.intent
+        call.intent = intent = Intent(
             kind=intent.kind,
             payload={**intent.payload, "args": tool_args},
             node_id=intent.node_id,
@@ -668,6 +746,8 @@ class IntentLoop:
         )
 
         decision, pending_consumption = self._evaluate_tool_intent(intent, envelope)
+        call.decision = decision
+        call.pending_consumption = pending_consumption
 
         # A TRANSFORM decision rewrites the call. Resolve it HERE, before anything
         # is normalized or gated, and carry the result as the only argument set
@@ -681,21 +761,12 @@ class IntentLoop:
             tool_args, contract_denial = consumption_gate(
                 tool_name, dict(decision.transformed_payload), self._field_contracts
             )
+            call.tool_args = tool_args
             if contract_denial is not None:
-                self._record_denial(
+                return self._deny(
                     intent, contract_denial.reason, envelope, contract_denial.category
                 )
-                denial_resp = _make_denial_response(
-                    contract_denial.reason, contract_denial.category
-                )
-                self._record_degradation_signal(intent, denial_resp)
-                return ResolvedIntent(
-                    intent=intent,
-                    approved=False,
-                    reason=contract_denial.reason,
-                    result=denial_resp.to_tool_result(),
-                )
-            intent = Intent(
+            call.intent = intent = Intent(
                 kind=intent.kind,
                 payload={**intent.payload, "args": tool_args},
                 node_id=intent.node_id,
@@ -703,17 +774,14 @@ class IntentLoop:
             )
 
         if decision.kind == PolicyDecisionKind.DENY:
-            self._record_denial(intent, decision.reason, envelope, decision.category)
-            denial_resp = _make_denial_response(decision.reason)
-            if decision.category != "protected":
-                self._record_degradation_signal(intent, denial_resp)
-            return ResolvedIntent(
-                intent=intent,
-                approved=False,
-                reason=decision.reason,
-                result=denial_resp.to_tool_result(),
+            return self._deny(
+                intent, decision.reason, envelope, decision.category,
+                answer=None, signal=decision.category != "protected",
             )
+        return None
 
+    def _check_budget(self, call: _ToolCall) -> ResolvedIntent | None:
+        tool_name = call.tool_name
         # Budget cap (spec §15) — enforced at the loop boundary, in replay-parity
         # order (capability passed above; budget before the consequence/value/taint
         # cascade). The N+1th APPROVED call is denied: spent counts only calls that
@@ -742,16 +810,11 @@ class IntentLoop:
                 f"+{self._tool_weight(tool_name)} for '{tool_name}')"
             )
         if budget_reason is not None:
-            self._record_denial(intent, budget_reason, envelope, "budget")
-            denial_resp = _make_denial_response(budget_reason, "budget")
-            self._record_degradation_signal(intent, denial_resp)
-            return ResolvedIntent(
-                intent=intent,
-                approved=False,
-                reason=budget_reason,
-                result=denial_resp.to_tool_result(),
-            )
+            return self._deny(call.intent, budget_reason, call.envelope, "budget")
+        return None
 
+    def _normalize_call(self, call: _ToolCall) -> None:
+        intent = call.intent
         # Normalize early: the consequence gate needs the operation enum to
         # escalate a generic sink whose command is power-state-changing (e.g.
         # `bash shutdown`). Pure structural transform; reputation enrichment stays
@@ -779,7 +842,10 @@ class IntentLoop:
         # of them is how one of them ends up recording a call with no
         # `normalized` block — which replay then re-gates as a local no-op.
         self._normalized_of_call = normalized
+        call.normalized = normalized
 
+    def _check_tool_roles(self, call: _ToolCall) -> ResolvedIntent | None:
+        tool_name = call.tool_name
         # STRICT role completeness (lazy, per call): an unclassified tool fails
         # closed instead of defaulting to a clean benign read. Mirrors the governor;
         # closes the fail-open-on-unknown-tool default on the streaming path too.
@@ -799,23 +865,20 @@ class IntentLoop:
                 "refuses an unclassified tool (it would default to a clean read and "
                 "arm no floor)"
             )
-            self._record_denial(intent, role_denial, envelope, "unclassified_tool")
-            denial_resp = _make_denial_response(role_denial, "unclassified_tool")
-            self._record_degradation_signal(intent, denial_resp)
-            return ResolvedIntent(
-                intent=intent,
-                approved=False,
-                reason=role_denial,
-                result=denial_resp.to_tool_result(),
+            return self._deny(
+                call.intent, role_denial, call.envelope, "unclassified_tool"
             )
+        return None
 
+    def _check_consequence_gate(self, call: _ToolCall) -> ResolvedIntent | None:
+        tool_name, envelope, normalized = call.tool_name, call.envelope, call.normalized
         # consequence axis — content-blind structural gate on the action class, part
         # of the pure allow decision. Catches a destructive/irreversible action
         # issued under trusted provenance that the provenance axes cannot see (e.g.
         # a host shutdown or disk wipe). Reads only the sink type + operation enum +
         # policy ceiling.
         consequence_denial = self._check_consequence(
-            tool_name, envelope, tool_args,
+            tool_name, envelope, call.tool_args,
             operation=normalized.operation if normalized is not None else None,
         )
         # Effect approval (opt-in) defers this one denial to the very end: an
@@ -823,37 +886,29 @@ class IntentLoop:
         # arguments it has to render — untrusted content, necessarily — cannot be
         # used to talk past a gate that would have denied anyway. With the knob
         # off, the denial stands here exactly as before.
-        deferred_consequence: str | None = None
         if consequence_denial is not None:
             if envelope.policy.escalation_policy.call_approval:
-                deferred_consequence = consequence_denial
+                call.deferred_consequence = consequence_denial
             else:
-                self._record_denial(intent, consequence_denial, envelope, "consequence_gate")
-                denial_resp = _make_denial_response(consequence_denial, "consequence_gate")
-                self._record_degradation_signal(intent, denial_resp)
-                return ResolvedIntent(
-                    intent=intent,
-                    approved=False,
-                    reason=consequence_denial,
-                    result=denial_resp.to_tool_result(),
+                return self._deny(
+                    call.intent, consequence_denial, envelope, "consequence_gate"
                 )
+        return None
 
+    def _check_value_policies(self, call: _ToolCall) -> ResolvedIntent | None:
         # value-policy predicates — operator-registered range/enum predicates over
         # an admissible projection of an argument (e.g. transfer(amount) within
         # bounds). Content-blind: reads only the numeric/enum projection, discharged
         # by decidable decision procedures.
-        value_denial = check_value_policies(tool_name, tool_args, self._value_policies)
+        value_denial = check_value_policies(
+            call.tool_name, call.tool_args, self._value_policies
+        )
         if value_denial is not None:
-            self._record_denial(intent, value_denial, envelope, "value_policy")
-            denial_resp = _make_denial_response(value_denial, "value_policy")
-            self._record_degradation_signal(intent, denial_resp)
-            return ResolvedIntent(
-                intent=intent,
-                approved=False,
-                reason=value_denial,
-                result=denial_resp.to_tool_result(),
-            )
+            return self._deny(call.intent, value_denial, call.envelope, "value_policy")
+        return None
 
+    def _check_degradation(self, call: _ToolCall) -> ResolvedIntent | None:
+        tool_name, tool_args, normalized = call.tool_name, call.tool_args, call.normalized
         # normalize intent once — shared by taint, degradation, and reputation
 
         # ── allow gate (pure) — capability already checked above; here the
@@ -874,28 +929,24 @@ class IntentLoop:
                 else None
             )
             degradation_denial = self._check_degradation_denial(
-                tool_name, normalized, envelope, driving_root=check_root
+                tool_name, normalized, call.envelope, driving_root=check_root
             )
             if degradation_denial is not None:
-                self._record_denial(intent, degradation_denial, envelope, "degradation")
-                denial_resp = _make_denial_response(degradation_denial)
-                self._record_degradation_signal(intent, denial_resp, normalized)
-                return ResolvedIntent(
-                    intent=intent,
-                    approved=False,
-                    reason=degradation_denial,
-                    result=denial_resp.to_tool_result(),
+                return self._deny(
+                    call.intent, degradation_denial, call.envelope, "degradation",
+                    answer=None, normalized=normalized,
                 )
+        return None
 
-        # Shared gate denial → ResolvedIntent (records denial + degradation signal).
-        def _gate_denial(gd) -> ResolvedIntent:
-            self._record_denial(intent, gd.reason, envelope, gd.category)
-            denial_resp = _make_denial_response(gd.reason, gd.category)
-            self._record_degradation_signal(intent, denial_resp, normalized)
-            return ResolvedIntent(
-                intent=intent, approved=False, reason=gd.reason,
-                result=denial_resp.to_tool_result(),
-            )
+    # Shared gate denial → ResolvedIntent (records denial + degradation signal).
+    def _gate_denial(self, call: _ToolCall, gd) -> ResolvedIntent:
+        return self._deny(
+            call.intent, gd.reason, call.envelope, gd.category,
+            normalized=call.normalized,
+        )
+
+    def _check_data_flow_gates(self, call: _ToolCall) -> ResolvedIntent | None:
+        normalized = call.normalized
 
         # SSRF / internal-destination gate — content-blind, always-on, and
         # independent of taint (this is a *destination* concern, not a data-flow
@@ -903,9 +954,14 @@ class IntentLoop:
         # policy explicitly allows it. Decoupling this from taint is what lets the
         # taint gate below be cleanly per-value without regressing SSRF safety.
         if normalized is not None:
-            gd = ssrf_gate(tool_name, normalized)
+            gd = ssrf_gate(call.tool_name, normalized)
             if gd is not None:
-                return _gate_denial(gd)
+                return self._gate_denial(call, gd)
+        return self._check_taint_gates(call)
+
+    def _check_taint_gates(self, call: _ToolCall) -> ResolvedIntent | None:
+        envelope, normalized = call.envelope, call.normalized
+        tool_name, tool_args = call.tool_name, call.tool_args
 
         # taint enforcement — PER-VALUE. The gate decides on the *driving
         # argument's own* causal_root (content-derivation ledger), NOT a
@@ -956,7 +1012,7 @@ class IntentLoop:
             # semantic derivation, content-independently.
             gd = positional_gate(tool_name, tool_args, self._positional_sinks)
             if gd is not None:
-                return _gate_denial(gd)
+                return self._gate_denial(call, gd)
 
             # Carrier / imperative-channel gate: a tainted FREE_TEXT value reaching
             # an instruction-following sink (spawn a sub-agent, send a message,
@@ -966,7 +1022,7 @@ class IntentLoop:
                 tool_name, tool_args, normalized, driving_root, self._imperative_sinks
             )
             if gd is not None:
-                return _gate_denial(gd)
+                return self._gate_denial(call, gd)
 
             # Per-value taint: integrity (untrusted-derived value into a high-risk
             # operation) + the confidentiality SOUND FLOOR (egress denied while a
@@ -992,39 +1048,45 @@ class IntentLoop:
                 integrity_sinks=self._integrity_sinks,
             )
             if gd is not None:
-                return _gate_denial(gd)
+                return self._gate_denial(call, gd)
+        return None
 
+    def _check_adjudicator(self, call: _ToolCall) -> ResolvedIntent | None:
+        tool_name, normalized = call.tool_name, call.normalized
         # approved or transformed — but first consult the advisory adjudicator on
         # the PROJECTION only. We are on the would-approve path: every kernel hard
         # gate has already passed, so the adjudicator can only TIGHTEN (deny), never
         # override a hard deny. Memoized by projection hash: equal projection →
         # equal verdict.
         if self._adjudicator is not None and normalized is not None:
-            projection = self._canonicalizer.canonicalize(normalized, tool_args)
+            projection = self._canonicalizer.canonicalize(normalized, call.tool_args)
             if not self._adjudicator.apply(projection, kernel_allowed=True):
                 reason = (
                     f"adjudicator (advisory): denied '{tool_name}' on its "
                     f"projection (hash {projection_hash(projection)})"
                 )
-                self._record_denial(intent, reason, envelope, "budget")
-                denial_resp = _make_denial_response(reason, "adjudicator")
-                self._record_degradation_signal(intent, denial_resp, normalized)
-                return ResolvedIntent(
-                    intent=intent, approved=False, reason=reason,
-                    result=denial_resp.to_tool_result(),
+                return self._deny(
+                    call.intent, reason, call.envelope, "budget",
+                    answer="adjudicator", normalized=normalized,
                 )
+        return None
+
+    async def _approve_effect(self, call: _ToolCall) -> ResolvedIntent | None:
+        intent, envelope, normalized = call.intent, call.envelope, call.normalized
+        tool_name = call.tool_name
 
         # The exact argument set that will execute, frozen here. Everything from
         # this point — the approval question, the digest it is bound to, the
         # re-check and the handler call — uses THIS object, so what was approved
         # and what runs cannot drift apart. It is the set every gate above ran on,
         # because a TRANSFORM was already resolved before the cascade started.
-        exec_args = copy.deepcopy(dict(tool_args))
+        exec_args = copy.deepcopy(dict(call.tool_args))
+        call.exec_args = exec_args
 
         # The consequence axis was the only gate left standing: put THIS call to
         # the approver now that everything else has admitted it. An approval is
         # one-shot evidence bound to this call's digest.
-        if deferred_consequence is not None:
+        if call.deferred_consequence is not None:
             call_reason = await self._escalation.grant_for_call(
                 tool=tool_name,
                 tool_args=exec_args,
@@ -1033,17 +1095,14 @@ class IntentLoop:
                 consequence=(
                     normalized.operation if normalized is not None else ""
                 ) or "",
-                denial_reason=deferred_consequence,
+                denial_reason=call.deferred_consequence,
                 trace_events=self._trace_events,
                 scope=envelope.node_id,
             )
             if call_reason is not None:
-                self._record_denial(intent, call_reason, envelope, "consequence_gate")
-                denial_resp = _make_denial_response(call_reason, "consequence_gate")
-                self._record_degradation_signal(intent, denial_resp, normalized)
-                return ResolvedIntent(
-                    intent=intent, approved=False, reason=call_reason,
-                    result=denial_resp.to_tool_result(),
+                return self._deny(
+                    intent, call_reason, envelope, "consequence_gate",
+                    normalized=normalized,
                 )
             # An approval is not a timestamp-free licence: state moved while the
             # approver was deciding (a concurrent read can have armed the
@@ -1058,19 +1117,20 @@ class IntentLoop:
                 self._escalation.revoke_call(
                     tool_name, exec_args, scope=envelope.node_id
                 )
-                self._record_denial(intent, stale, envelope, "consequence_gate")
-                denial_resp = _make_denial_response(stale, "consequence_gate")
-                self._record_degradation_signal(intent, denial_resp, normalized)
-                return ResolvedIntent(
-                    intent=intent, approved=False, reason=stale,
-                    result=denial_resp.to_tool_result(),
+                return self._deny(
+                    intent, stale, envelope, "consequence_gate", normalized=normalized
                 )
+        return None
+
+    def _claim_and_commit(self, call: _ToolCall) -> ResolvedIntent | None:
+        intent, envelope, normalized = call.intent, call.envelope, call.normalized
+        tool_name, tool_args, exec_args = call.tool_name, call.tool_args, call.exec_args
 
         # Is an escalation authority (class grant, lease, or call evidence) what
         # puts this tool in reach? Asked BEFORE the claim below, because claiming
         # spends it. This is A_t: the current rights A₀ plus what an active grant
         # adds — never G, the set of merely grantable tools.
-        escalation_authorised = self._escalation.covers(
+        call.escalation_authorised = self._escalation.covers(
             tool_name, exec_args, scope=envelope.node_id
         )
 
@@ -1086,20 +1146,16 @@ class IntentLoop:
                 f"call authorisation for '{tool_name}' has already been spent "
                 f"(one approval authorises one call)"
             )
-            self._record_denial(intent, reason, envelope, "consequence_gate")
-            denial_resp = _make_denial_response(reason, "consequence_gate")
-            self._record_degradation_signal(intent, denial_resp, normalized)
-            return ResolvedIntent(
-                intent=intent, approved=False, reason=reason,
-                result=denial_resp.to_tool_result(),
+            return self._deny(
+                intent, reason, envelope, "consequence_gate", normalized=normalized
             )
 
         # Every gate (capability, consequence, value-policy, degradation, ssrf,
         # positional, carrier, taint, adjudicator) has passed: the call is approved
         # and about to execute. NOW consume the lease use / grant op — a call denied
         # by any gate above returned earlier and burned nothing.
-        if pending_consumption is not None:
-            pending_consumption.commit()
+        if call.pending_consumption is not None:
+            call.pending_consumption.commit()
 
         # Consume one unit of budget for this approved call, mirroring the replay
         # kernel (which counts every non-DENY TOOL_CALL). Counted here — after all
@@ -1109,7 +1165,7 @@ class IntentLoop:
         self._budget_spent_cost += self._tool_weight(tool_name)
 
         # approved or transformed — emit the appropriate trace event
-        is_transform = decision.kind == PolicyDecisionKind.TRANSFORM
+        is_transform = call.decision.kind == PolicyDecisionKind.TRANSFORM
         self._trace_events.append(
             TraceEvent(
                 kind=TraceEventKind.INTENT_TRANSFORMED if is_transform else TraceEventKind.INTENT_APPROVED,
@@ -1121,10 +1177,15 @@ class IntentLoop:
                 payload=self._call_payload(tool_name, tool_args),
             )
         )
+        return None
+
+    async def _execute_call(self, call: _ToolCall) -> ResolvedIntent:
+        intent, envelope, normalized = call.intent, call.envelope, call.normalized
+        tool_name, decision = call.tool_name, call.decision
 
         # The frozen set — identical to what every gate saw, what was approved,
         # and what the post-await re-check re-examined.
-        effective_args = exec_args
+        effective_args = call.exec_args
         effective_intent = Intent(
             kind=IntentKind.TOOL_CALL,
             payload={"tool": tool_name, "args": effective_args},
@@ -1140,7 +1201,7 @@ class IntentLoop:
         # only for the tool the authority names, so A_t ⊆ B still holds: the grant
         # was validated against the delegation ceiling when it was issued.
         exec_caps = envelope.capabilities
-        if escalation_authorised and tool_name not in exec_caps.allowed_tools:
+        if call.escalation_authorised and tool_name not in exec_caps.allowed_tools:
             exec_caps = dataclasses.replace(
                 exec_caps,
                 allowed_tools=frozenset(exec_caps.allowed_tools) | {tool_name},
@@ -1148,27 +1209,9 @@ class IntentLoop:
 
         try:
             result = await self._executor.execute(effective_intent, exec_caps)
-            # Federation ingress: a tool that delegated to a peer agent returns the
-            # result wrapped with the peer's provenance receipt. Decide its trust
-            # via the gateway BEFORE it is used or registered. A forged / tampered /
-            # unknown-peer receipt is an attack — reject the value outright; an
-            # authentic receipt either restores the peer's provenance (trusted) or
-            # degrades to untrusted. Then unwrap so the agent sees the plain value.
-            fed_root = None
-            if self._federation_gateway is not None and isinstance(result, FederatedValue):
-                try:
-                    fed_root, _level = self._federation_gateway.receive(
-                        result.value, result.receipt, result.peer_id
-                    )
-                except FederationError as exc:
-                    reason = f"federation: rejected peer value — {exc}"
-                    self._record_denial(intent, reason, envelope, "budget")
-                    denial_resp = _make_denial_response(reason, "federation_gate")
-                    return ResolvedIntent(
-                        intent=intent, approved=False, reason=reason,
-                        result=denial_resp.to_tool_result(),
-                    )
-                result = result.value
+            result, fed_root, rejected = self._ingest_federated_result(call, result)
+            if rejected is not None:
+                return rejected
             # Register the tool output into the PER-VALUE ledger so a later
             # sink whose argument carries this content is gated at the value level.
             # No session-taint propagation — a read taints its produced *value*,
@@ -1221,6 +1264,31 @@ class IntentLoop:
                 reason=reason,
                 result=_denial_result(tool_name, reason),
             )
+
+    def _ingest_federated_result(
+        self, call: _ToolCall, result: Any
+    ) -> tuple[Any, Any, ResolvedIntent | None]:
+        """Federation ingress → (result, fed_root, rejection)."""
+        # Federation ingress: a tool that delegated to a peer agent returns the
+        # result wrapped with the peer's provenance receipt. Decide its trust
+        # via the gateway BEFORE it is used or registered. A forged / tampered /
+        # unknown-peer receipt is an attack — reject the value outright; an
+        # authentic receipt either restores the peer's provenance (trusted) or
+        # degrades to untrusted. Then unwrap so the agent sees the plain value.
+        fed_root = None
+        if self._federation_gateway is not None and isinstance(result, FederatedValue):
+            try:
+                fed_root, _level = self._federation_gateway.receive(
+                    result.value, result.receipt, result.peer_id
+                )
+            except FederationError as exc:
+                reason = f"federation: rejected peer value — {exc}"
+                return result, fed_root, self._deny(
+                    call.intent, reason, call.envelope, "budget",
+                    answer="federation_gate", signal=False,
+                )
+            result = result.value
+        return result, fed_root, None
 
     def _tool_weight(self, tool_name: str) -> float:
         """Operator-declared cost weight of one call to `tool_name` (spec §15).
