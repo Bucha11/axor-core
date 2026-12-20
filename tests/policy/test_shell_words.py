@@ -66,6 +66,10 @@ def test_a_read_by_path_is_unchanged() -> None:
 
 @pytest.fixture
 def workspace(tmp_path: Path) -> Path:
+    outside = tmp_path / "elsewhere" / "node_modules" / ".bin" / "outsider"
+    outside.parent.mkdir(parents=True)
+    outside.write_text("#!/bin/sh\n")
+    tmp_path = tmp_path / "repo"
     for tool in ("mocha", "eslint", "vue-cli-service"):
         b = tmp_path / "node_modules" / ".bin" / tool
         b.parent.mkdir(parents=True, exist_ok=True)
@@ -82,6 +86,9 @@ def workspace(tmp_path: Path) -> Path:
     "python3 - <<'EOF'\nprint(1)\nEOF\nnpx eslint src",
     "npx vue-cli-service build --mode stg",
     "cd web && npx vite build",
+    "S=1; echo $S\ncd web\nnpx vite build",
+    "cd packages/api; ls\ncd ../../web; npx vite build",
+    "(cd packages/api && ls); (cd web && npx vite build)",
     "npm exec mocha",
 ])
 def test_the_workspaces_installed_tool_is_its_own_code(workspace: Path, cmd: str) -> None:
@@ -90,6 +97,10 @@ def test_the_workspaces_installed_tool_is_its_own_code(workspace: Path, cmd: str
 
 @pytest.mark.parametrize("cmd", [
     "npx limitkit init",                   # not installed here
+    "npx vite build",                      # installed in web, not here
+    "cd web\nnpx limitkit init",
+    "cd web\ncd ../../elsewhere\nnpx outsider",
+    "cd ..\ncd elsewhere\nnpx outsider",   # installed, but outside the workspace
     "npx mocha@10 src",                    # a version: fetched
     "npx -p limitkit mocha",               # another package
     "npx --package=limitkit mocha",

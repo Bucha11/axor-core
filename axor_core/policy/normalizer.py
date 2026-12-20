@@ -557,10 +557,16 @@ class IntentNormalizer:
             return False
         root = Path(self._workdir)
         folders = [root, *root.parents]
-        for d in re.findall(r"(?:^|[;&|(]\s*)cd\s+([^\s;&|]+)", cmd):
-            # a folder of the workspace only: one elsewhere is not its code
-            if self._path_is_within(d.strip("'\""), str(root)):
-                folders.append((root / Path(d.strip("'\"")).expanduser()).resolve(strict=False))
+        here = root
+        for d in re.findall(r"(?:^|[;&|(\n]\s*)cd\s+([^\s;&|)]+)", cmd):
+            # each cd goes on from the one before it; from the workdir too, as
+            # after a `(cd a && …)` that has ended
+            target = Path(d.strip("'\"")).expanduser()
+            here = (here / target).resolve(strict=False)
+            for folder in (here, (root / target).resolve(strict=False)):
+                # a folder of the workspace only: one elsewhere is not its code
+                if self._path_is_within(str(folder), str(root)):
+                    folders.append(folder)
         return any((f / "node_modules" / ".bin" / name).exists() for f in folders)
 
     def _classify_data_flow(
