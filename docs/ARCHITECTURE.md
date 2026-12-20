@@ -78,6 +78,8 @@ axor_core/
 │   ├── intent_loop.py     IntentLoop — stream interception, ToolResultBus, SpawnCallback,
 │   │                                   DegradationEngine pre-check + signal recording;
 │   │                                   delegates the structural gates to policy/gates.py
+│   ├── dispatch.py        SpawnDispatch — IntentLoop's spawn_child and send_message paths
+│   ├── loop_records.py    LoopRecords — what IntentLoop only records: trace events, tokens, value taint
 │   ├── canonicalizer.py   IntentCanonicalizer — strips raw strings before any advisory/detection layer
 │   ├── spawn.py           ChildSpawner — _validate_child_policy(), SpawnValidationError
 │   ├── findings.py        verify_findings — a findings role's answer checked against
