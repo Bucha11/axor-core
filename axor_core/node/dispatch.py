@@ -167,9 +167,11 @@ class SpawnDispatch:
     async def _run_child(self, tool_use_id: str, args: dict) -> Any:
         task = args.get("task", "")
         context_hint = args.get("context_hint", "")
-        task_id = str(args["task_id"]) if args.get("task_id") else None
-        return await self._spawn_callback(tool_use_id, task, context_hint,
-                                          role=args.get("role") or None, task_id=task_id)
+        # named only when asked for: a host's callback may take the three alone
+        more = {k: v for k, v in (("role", args.get("role")),
+                                  ("task_id", str(args["task_id"]) if args.get("task_id") else ""))
+                if v}
+        return await self._spawn_callback(tool_use_id, task, context_hint, **more)
 
     def _dispatch_message(self, payload: dict, envelope: ExecutionEnvelope
                           ) -> tuple[Any, bool]:
