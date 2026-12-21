@@ -114,16 +114,18 @@ from axor_core.federation.ladder import (  # noqa: E402
 )
 
 
-def _attestation(forge: bool = False) -> GovernanceAttestation:
+def _attestation(forge: bool = False, issued_at: int | None = None,
+                 life: int = 3600) -> GovernanceAttestation:
+    import dataclasses
+    import time
+
+    at = int(time.time()) - 10 if issued_at is None else issued_at
     att = GovernanceAttestation(
         peer_id="partner", kernel_version="0.9.2",
-        config_hash="sha256:abc", signature=b"",
+        config_hash="sha256:abc", signature=b"", issued_at=at, expires_at=at + life,
     )
     signer = HmacSigner(shared_key=b"WRONG-key-32-bytes-xxxxxxxxxxxxxx") if forge else SIGNER
-    return GovernanceAttestation(
-        peer_id=att.peer_id, kernel_version=att.kernel_version,
-        config_hash=att.config_hash, signature=signer.sign(att.payload()),
-    )
+    return dataclasses.replace(att, signature=signer.sign(att.payload()))
 
 
 def test_undeclared_channel_pins_l0() -> None:
@@ -160,3 +162,26 @@ def test_missing_attestation_for_attested_declaration_is_evidenced() -> None:
     grant = establish_channel(_decl(L2, attested=True))
     assert grant.governance_attested is False
     assert "governance_attestation_failed" in grant.evidence
+
+
+def test_f0_attestation_fields_cannot_trade_boundaries() -> None:
+    import dataclasses
+
+    a = _attestation()
+    shifted = dataclasses.replace(a, peer_id="partne", kernel_version="r0.9.2")
+    assert a.payload() != shifted.payload()
+    grant = establish_channel(_decl(L2, attested=True), attestation=shifted)
+    assert grant.governance_attested is False
+
+
+def test_f0_an_expired_attestation_pins_the_channel_without_attested_standing() -> None:
+    import time
+
+    old = _attestation(issued_at=int(time.time()) - 7200)
+    grant = establish_channel(_decl(L2, attested=True), attestation=old)
+    assert grant.level == L2 and grant.governance_attested is False
+    assert "governance_attestation_expired" in grant.evidence
+    fresh = establish_channel(_decl(L2, attested=True), attestation=_attestation(life=60))
+    now = time.time()
+    assert fresh.attested_at(now) and not fresh.attested_at(now + 120)
+    assert not fresh.attested_at(now, config_hash="sha256:other")   # re-verify on change

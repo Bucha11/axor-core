@@ -48,6 +48,7 @@ def receipt_to_dict(receipt: FederationReceipt) -> dict:
         "sensitive": receipt.sensitive,
         "nonce": receipt.nonce,
         "expires_at": receipt.expires_at,
+        "issued_at": receipt.issued_at,
         "signature": receipt.signature.hex(),
     }
 
@@ -65,6 +66,7 @@ def receipt_from_dict(d: dict) -> FederationReceipt:
         nonce=d.get("nonce", ""),
         expires_at=float(d.get("expires_at", 0.0)),
         signature=bytes.fromhex(d["signature"]),
+        issued_at=float(d.get("issued_at", 0.0)),
     )
 
 

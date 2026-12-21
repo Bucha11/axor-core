@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "axor-core"
-version = "0.13.12"
+version = "0.13.13"
 description = "Provider-agnostic governance kernel for agent systems"
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -40,6 +40,8 @@ dev = [
     "pytest-cov>=5.0",
     "hypothesis>=6.100",
     "import-linter>=2.0",
+    # tests exercise GovernanceConfig.from_yaml (the config extra)
+    "PyYAML>=6.0",
 ]
 mutation = [
     "mutmut>=2.4",

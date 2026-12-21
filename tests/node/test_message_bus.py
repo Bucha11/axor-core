@@ -252,3 +252,85 @@ def test_peer_inbound_forged_assertion_falls_to_l0_evidenced() -> None:
     received = [e for e in events if e.kind is EventKind.MESSAGE_RECEIVED][-1]
     assert any("assertion_forged_fell_to_l0" in e
                for e in received.payload["ladder_evidence"])
+
+
+def test_f0_the_l2_discount_applies_only_to_a_declared_message_class() -> None:
+    import dataclasses
+
+    from axor_core.federation.ladder import L2
+
+    signer = HmacSigner(shared_key=b"fed-key-32-bytes-long-xxxxxxxxxx")
+    bus, _ours, theirs, events = _peer_bus(L2)         # discounts "default" only
+    for n, cls in enumerate(("default", "status")):
+        value = f"their summary {n}"
+        theirs.register_value(value, CausalRoot.cross_process_in())
+        env = make_envelope(theirs, "partner", "ours", "peer", value, signer=signer,
+                            message_class=cls)
+        assert (cls == "default") == (env.signed_payload() == dataclasses.replace(
+            env, message_class="default").signed_payload())
+        bus.send(env)
+        evidence = [e for e in events if e.kind is EventKind.MESSAGE_RECEIVED][-1] \
+            .payload["ladder_evidence"]
+        assert ("l2_discount_applied" in evidence) == (cls == "default")
+    # the class is signed: relabelling a signed envelope breaks its assertion
+    env = make_envelope(theirs, "partner", "ours", "peer", "x", signer=signer,
+                        message_class="status")
+    bus.send(dataclasses.replace(env, message_class="default"))
+    evidence = [e for e in events if e.kind is EventKind.MESSAGE_RECEIVED][-1] \
+        .payload["ladder_evidence"]
+    assert any("assertion_forged" in e for e in evidence)
+
+
+# ── G3: envelope labels come from the sender's ledger ─────────────────────────
+
+
+def _hand_built(engines, value, root: CausalRoot):
+    from axor_core.node.messaging import MessageEnvelope
+
+    return MessageEnvelope(msg_id="msg_hand", from_node="a", to_node="b",
+                           edge_kind="lateral", value=value, root=root,
+                           value_ref="v_hand")
+
+
+def test_hand_built_clean_envelope_for_a_tainted_value_is_denied() -> None:
+    bus, eng, events = _bus_with("a", "b")
+    value = "text fetched from the web"
+    eng["a"].register_value(value, CausalRoot.cross_process_in())
+    with pytest.raises(MessageDenied):
+        bus.send(_hand_built(eng, value, CausalRoot.constant()))
+    assert not eng["b"].derive_value(value).is_tainted  # never delivered
+    sent = [e for e in events if e.kind is EventKind.MESSAGE_SENT]
+    assert sent and sent[-1].verdict is Verdict.DENY and sent[-1].gate == "message_gate"
+
+
+def test_stripped_sensitive_flag_is_denied() -> None:
+    from axor_core.contracts.taint import TaintSource
+
+    bus, eng, _ = _bus_with("a", "b")
+    value = "AWS_SECRET=AKIA12345EXAMPLE"
+    eng["a"].register_value(value, CausalRoot.external_read(TaintSource.FILE, sensitive=True))
+    stripped = CausalRoot(sources=frozenset({TaintSource.FILE}), sensitive=False)
+    with pytest.raises(MessageDenied):
+        bus.send(_hand_built(eng, value, stripped))
+
+
+def test_stale_envelope_is_denied() -> None:
+    """Built while the value was clean; the value was tainted before the send."""
+    bus, eng, _ = _bus_with("a", "b")
+    value = "summary that later turns out to come from a web page"
+    env = make_envelope(eng["a"], "a", "b", "lateral", value)
+    assert not env.root.is_tainted
+    eng["a"].register_value(value, CausalRoot.cross_process_in())
+    with pytest.raises(MessageDenied):
+        bus.send(env)
+
+
+def test_over_labelled_envelope_passes() -> None:
+    from axor_core.contracts.taint import TaintSource
+
+    bus, eng, events = _bus_with("a", "b")
+    value = "a plain constant"
+    over = CausalRoot.external_read(TaintSource.FILE, sensitive=True)
+    bus.send(_hand_built(eng, value, over))
+    assert eng["b"].derive_value(value).sensitive
+    assert any(e.kind is EventKind.MESSAGE_RECEIVED for e in events)

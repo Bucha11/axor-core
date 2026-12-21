@@ -8,6 +8,9 @@ from typing import TYPE_CHECKING, Callable
 if TYPE_CHECKING:
     from axor_core.contracts.admission import AdmissionController
     from axor_core.contracts.directives import ControlDirectives
+    from axor_core.contracts.assignment import Assignment
+    from axor_core.node.assignment import AssignmentBook
+    from axor_core.node.messaging import InMemoryMessageBus
 
 from axor_core import trace as trace_mod
 from axor_core.budget.policy_engine import BudgetPolicyEngine, OptimizationAction
@@ -146,7 +149,19 @@ class GovernedNode:
         per_node_degradation: bool = False,
         child_roles: "dict | None" = None,
         max_parallel_children: int | None = None,
+        assignments: "AssignmentBook | None" = None,
+        assignment: "Assignment | None" = None,
+        message_bus: "InMemoryMessageBus | None" = None,
     ) -> None:
+        # This node's tasks and their attempts, as a parent (spec v2 Ch.4 §4a),
+        # and which attempt this node itself is, as a child (None at the root).
+        from axor_core.node.assignment import AssignmentBook
+
+        self._assignments = assignments if assignments is not None else AssignmentBook()
+        self._assignment = assignment
+        # Inter-node messages: a send_message call goes through this node's gates
+        # and then this bus. None = the node cannot send messages.
+        self._message_bus = message_bus
         # Operator-declared child roles (axor_core.contracts.roles): which agent
         # and model a child spawned under each name runs on. Inherited by every
         # descendant — a child spawns from the same roster, under its own policy.
@@ -363,6 +378,7 @@ class GovernedNode:
 
         async def _spawn_child_callback(
             tool_use_id: str, task: str, context_hint: str, role: str | None = None,
+            task_id: str | None = None,
         ) -> str:
             from axor_core.errors.exceptions import (
                 ChildNotAllowedError,
@@ -376,6 +392,7 @@ class GovernedNode:
                     "context_hint": context_hint,
                     "tool_use_id": tool_use_id,
                     "role": role or "",
+                    **({"task_id": task_id} if task_id else {}),
                 },
                 node_id=envelope.node_id,
                 sequence=0,
@@ -393,12 +410,24 @@ class GovernedNode:
             except Exception as e:
                 return f"[child spawn failed: {e}]"
 
+        self._assignments.bind(trace_events, envelope.node_id)
+        if self._message_bus is not None:
+            degradation = self._degradation_engine
+            self._message_bus.register(
+                envelope.node_id, self._taint_engine,
+                (lambda: degradation.state.level) if degradation is not None else None,
+                assignments=self._assignments,
+            )
+
         intent_loop = IntentLoop(
             capability_executor=self._cap_executor,
             trace_events=trace_events,
             current_depth=self._depth,
             tool_result_callback=tool_result_callback,
             spawn_callback=_spawn_child_callback,
+            assignments=self._assignments,
+            assignment=self._assignment,
+            message_bus=self._message_bus,
             # _handle_spawn builds the child's engine by inheriting this one
             # (context root, trusted index, integrity mode), so the loop may judge
             # a spawn on what the task visibly carries — see _spawn_taint_reason.
@@ -547,6 +576,89 @@ class GovernedNode:
 
         return "".join(output_parts), payload, budget_export_mode
 
+    async def _accept_child(self, spec, artifact: str, checked, returned,
+                            assignment, child_id: str, envelope, trace_events: list):
+        import asyncio
+        import inspect
+
+        from axor_core.contracts.acceptance import Subject, Verdict
+        from axor_core.contracts.trace import ChildAcceptanceEvent
+        from axor_core.kernel import acceptance as acc
+
+        if spec.kind == "findings":
+            verdict = acc.findings_verdict(checked)
+        elif spec.kind == "schema":
+            verdict = acc.schema_verdict(artifact, spec.required)
+        else:
+            subject = Subject(child_id, assignment.task_id, assignment.attempt)
+
+            async def _run():
+                if inspect.iscoroutinefunction(spec.evaluate):
+                    return await spec.evaluate(artifact, subject)
+                # a host check that runs a command must not block the loop
+                out = await asyncio.to_thread(spec.evaluate, artifact, subject)
+                return await out if inspect.isawaitable(out) else out
+
+            try:
+                verdict = await asyncio.wait_for(_run(), spec.timeout_s)
+            except TimeoutError:
+                verdict = Verdict(False, f"acceptance check timed out after "
+                                         f"{spec.timeout_s:.0f}s")
+            except Exception as exc:  # noqa: BLE001 - a broken check rejects
+                verdict = Verdict(False, f"acceptance check failed: {type(exc).__name__}")
+            if not isinstance(verdict, Verdict):
+                verdict = Verdict(False, "acceptance check returned no verdict")
+        # What acceptance binds to: what the check judged (a commit the host
+        # checked out), else the value the parent is actually handed.
+        digest = verdict.subject_digest or acc.artifact_digest(returned)
+        trace_events.append(ChildAcceptanceEvent(
+            kind=(TraceEventKind.CHILD_ACCEPTED if verdict.accepted
+                  else TraceEventKind.CHILD_REJECTED),
+            node_id=envelope.node_id,
+            sequence=len(trace_events),
+            child_node_id=child_id,
+            task_id=assignment.task_id,
+            attempt=assignment.attempt,
+            eval_ref=spec.ref,
+            artifact_digest=digest,
+            observed_output_digest=(
+                acc.artifact_digest(verdict.observed) if verdict.observed else ""),
+            reason=verdict.reason,
+            on_reject="" if verdict.accepted else spec.on_reject,
+        ))
+        if verdict.accepted:
+            self._assignments.accepted(assignment, digest)
+            return returned
+        # A rejection does what the role declared, and nothing wider.
+        self._assignments.rejected(assignment, spec.on_reject)
+        then = {
+            "retry_narrower": "the task may be retried, narrower",
+            "escalate": "the task is held for an operator",
+            "drop": "the result is discarded and the task closed",
+            "degrade": "the result is discarded and the task closed",
+        }[spec.on_reject]
+        if spec.on_reject == "degrade" and self._degradation_engine is not None:
+            self._degradation_engine.tighten(
+                DegradationLevel.CAUTIOUS,
+                reason=f"child_rejected: task {assignment.task_id!r}",
+                trigger_intent="spawn",
+            )
+            then += "; degradation raised to CAUTIOUS"
+        notice = (f"[child rejected: task {assignment.task_id!r} attempt "
+                  f"{assignment.attempt}: {verdict.reason}; {then}]")
+        # the reason may quote the child (a test log): the notice carries the
+        # child's labels, never fewer
+        if self._taint_engine is not None and artifact:
+            self._taint_engine.register_value(
+                notice, self._taint_engine.derive_value(artifact))
+        return notice
+
+    def fence(self, task_id: str, reason: str = "cancel") -> bool:
+        """End the live attempt at ``task_id`` (spec v2 Ch.4 §4a): recorded in
+        this node's trace, the child's token cancelled, and anything the attempt
+        returns later is an orphan. False if the task has no live attempt."""
+        return self._assignments.fence(task_id, reason)
+
     # ── Spawn child ────────────────────────────────────────────────────────────
 
     async def _handle_spawn_child(
@@ -597,8 +709,14 @@ class GovernedNode:
                     self._cap_executor, trace_events, self._depth
                 ),
                 trace_events=trace_events,
+                assignments=self._assignments,
+                # the acceptance check is pinned at spawn (plan G2)
+                eval_ref=role.accept.ref if role is not None and role.accept else "",
             )
         )
+        assignment = self._assignments.state(
+            str(intent.payload.get("task_id") or f"task_{child_lineage.node_id}")
+        ).assignment
 
         child_raw_state = RawExecutionState(
             task=child_task_str,
@@ -680,14 +798,26 @@ class GovernedNode:
             directives=self._directives,
             child_roles=self._child_roles,
             max_parallel_children=self._max_parallel_children,
+            assignment=assignment,
+            message_bus=self._message_bus,
         )
 
+        # the paths a role's acceptance check reads are out of the child's
+        # reach (plan E2): they join the ceiling the child is composed under
+        child_ceiling = parent_policy
+        if role is not None and role.accept is not None and role.accept.paths:
+            import dataclasses as _dc
+
+            child_ceiling = _dc.replace(parent_policy, denied_write_paths=tuple(dict.fromkeys(
+                (*parent_policy.denied_write_paths, *role.accept.paths))))
+
         child_cancel = envelope.cancel_token.child_token()
+        self._assignments.attach(assignment.task_id, child_cancel)
         try:
             child_result = await child_node.run(
                 raw_state=child_raw_state,
                 extension_bundle=extension_bundle,
-                parent_policy=parent_policy,
+                parent_policy=child_ceiling,
                 # a role's policy is the child's starting point; run() still
                 # composes it under parent_policy and validates the result
                 override_policy=role.policy if role is not None else None,
@@ -716,6 +846,9 @@ class GovernedNode:
                     },
                 )
             )
+            # a dead attempt is over: fence it, so the task can be retried and
+            # nothing from this attempt can settle it later (Ch.4 §4a)
+            self._assignments.fence_attempt(assignment, "stale")
             if self._degradation_engine is not None:
                 self._degradation_engine.tighten(
                     DegradationLevel.CAUTIOUS,
@@ -791,26 +924,61 @@ class GovernedNode:
                 if returned is not child_result.output:
                     self._taint_engine.register_value(returned, remint)
 
+        # Settle or orphan (Ch.4 §4a). A result from an attempt the parent already
+        # fenced never settles the task: whatever its labels were, it arrives
+        # untrusted, and the parent is handed a notice instead of its content.
+        orphan = self._assignments.returned(assignment) == "orphan"
+        if orphan:
+            from axor_core.contracts.trace import OrphanResultEvent
+
+            if self._taint_engine is not None and child_result.output:
+                for value in {id(v): v for v in (child_result.output, returned)}.values():
+                    self._taint_engine.register_value(value, CausalRoot.mint(
+                        self._taint_engine.derive_value(value),
+                        CausalRoot.cross_process_in(),
+                    ))
+            trace_events.append(OrphanResultEvent(
+                kind=TraceEventKind.ORPHAN_RESULT,
+                node_id=envelope.node_id,
+                sequence=len(trace_events),
+                task_id=assignment.task_id,
+                attempt=assignment.attempt,
+                child_node_id=child_lineage.node_id,
+            ))
+            returned = (f"[orphan result: task {assignment.task_id!r} attempt "
+                        f"{assignment.attempt} was fenced; its output is not the "
+                        "task's result]")
+
+        # Acceptance (plan G2): the parent's own check of the artifact, after
+        # the child returned. A rejected result is never handed to the parent;
+        # an accepted one keeps its labels.
+        if not orphan and role is not None and role.accept is not None:
+            returned = await self._accept_child(
+                role.accept, child_result.output or "", checked, returned,
+                assignment, child_lineage.node_id, envelope, trace_events,
+            )
+
         # emit child_completed into parent trace
         from axor_core.contracts.trace import TraceEvent
 
-        trace_events.append(
-            TraceEvent(
-                kind=TraceEventKind.CHILD_COMPLETED,
-                node_id=envelope.node_id,
-                sequence=len(trace_events),
-                payload={
-                    "child_node_id": child_raw_state.lineage.node_id
-                    if child_raw_state.lineage
-                    else "unknown",
-                    "tokens": child_result.token_usage.total,
-                    "cancelled": child_result.metadata.get("cancelled", False),
-                    **({"findings_verified": checked["verified"],
-                        "findings_unverified": checked["unverified"]}
-                       if checked is not None else {}),
-                },
+        if not orphan:
+            trace_events.append(
+                TraceEvent(
+                    kind=TraceEventKind.CHILD_COMPLETED,
+                    node_id=envelope.node_id,
+                    sequence=len(trace_events),
+                    payload={
+                        "child_node_id": child_raw_state.lineage.node_id
+                        if child_raw_state.lineage
+                        else "unknown",
+                        "tokens": child_result.token_usage.total,
+                        "cancelled": child_result.metadata.get("cancelled", False),
+                        **({"findings_verified": checked["verified"],
+                            "findings_unverified": checked["unverified"]}
+                           if checked is not None else {}),
+                    },
+                )
             )
-        )
 
         # record child tokens in parent budget tracker so total_tokens_spent() is accurate
         if self._budget_engine:

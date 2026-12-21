@@ -28,6 +28,7 @@ not a silent downgrade) — spec v2 Ch.1 eval scenarios.
 """
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 
 from axor_core.contracts.taint import TaintSource
@@ -156,18 +157,26 @@ def receive_foreign(
 class GovernanceAttestation:
     """A peer's signed proof it runs under axor-core: kernel version + config
     hash (fact of governance only, decision v2-6 — the hash pins
-    accountability, never semantics; foreign configs are not parsed)."""
+    accountability, never semantics; foreign configs are not parsed).
+
+    Signed as JCS over named fields (plan F0), so no field's text can move a
+    boundary, and valid from ``issued_at`` to ``expires_at`` only: an old
+    attestation is not proof forever."""
 
     peer_id: str
     kernel_version: str
     config_hash: str
     signature: bytes
+    issued_at: int = 0
+    expires_at: int = 0
 
     def payload(self) -> bytes:
-        return (
-            f"governance{self.peer_id}{self.kernel_version}"
-            f"{self.config_hash}"
-        ).encode()
+        from axor_core.kernel.jcs import canonicalize
+
+        return b"governance" + canonicalize({
+            "peer_id": self.peer_id, "kernel_version": self.kernel_version,
+            "config_hash": self.config_hash, "issued_at": int(self.issued_at),
+            "expires_at": int(self.expires_at)})   # JCS takes no floats
 
 
 @dataclass(frozen=True)
@@ -180,6 +189,15 @@ class ChannelGrant:
     governance_attested: bool
     config_hash: str | None
     evidence: tuple[str, ...] = field(default_factory=tuple)
+    # when the attested standing lapses: re-establish with a fresh attestation
+    attested_until: int | None = None
+
+    def attested_at(self, now: float, config_hash: str | None = None) -> bool:
+        """Whether the channel still has attested standing: not past the
+        attestation's expiry, and (given one) for the same config hash."""
+        return (self.governance_attested and self.attested_until is not None
+                and now < self.attested_until
+                and (config_hash is None or config_hash == self.config_hash))
 
 
 def establish_channel(
@@ -187,6 +205,7 @@ def establish_channel(
     *,
     transport: str = "native",
     attestation: GovernanceAttestation | None = None,
+    now: float | None = None,
 ) -> ChannelGrant:
     """Channel establishment verifies the peer declaration from local config
     (protocol v0.2 §6a). Undeclared = L0. MCP-as-A2A is pinned L0/L1 at
@@ -202,11 +221,20 @@ def establish_channel(
     if transport == "mcp" and level == L2:
         level = L1
         evidence.append("mcp_transport_pinned_l1")
+    if transport == "a2a" and level == L2:
+        # the external A2A adapter (plan F3) never carries L2 assertions
+        level = L1
+        evidence.append("external_a2a_pinned_l1")
 
     attested = False
     config_hash: str | None = None
+    until: int | None = None
+    now = time.time() if now is None else now
     if declaration.governance_attested:
-        if (
+        if attestation is not None and not (
+                attestation.issued_at <= now < attestation.expires_at):
+            evidence.append("governance_attestation_expired")
+        elif (
             attestation is not None
             and declaration.verifier is not None
             and attestation.peer_id == declaration.peer_id
@@ -216,6 +244,7 @@ def establish_channel(
         ):
             attested = True
             config_hash = attestation.config_hash
+            until = attestation.expires_at
             evidence.append("governance_attestation_verified")
         else:
             # A declared-attested peer that cannot prove it: the channel still
@@ -223,7 +252,7 @@ def establish_channel(
             # standing (lower discounts apply) — and the failure is evidenced.
             evidence.append("governance_attestation_failed")
     return ChannelGrant(
-        declaration.peer_id, level, attested, config_hash, tuple(evidence)
+        declaration.peer_id, level, attested, config_hash, tuple(evidence), until
     )
 
 

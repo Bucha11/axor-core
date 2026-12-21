@@ -6,6 +6,7 @@ from axor_core.contracts.intent import Intent
 from axor_core.contracts.policy import ExportMode, ExecutionPolicy
 from axor_core.contracts.trace import ChildSpawnedEvent, TraceEventKind
 from axor_core.errors.exceptions import ChildNotAllowedError, SpawnValidationError
+from axor_core.node.assignment import AssignmentBook
 from axor_core.node.intent_loop import IntentLoop
 
 
@@ -84,6 +85,11 @@ def _validate_child_policy(
             f"{child_policy.max_unattended_consequence.name!r} exceeds parent "
             f"{parent_policy.max_unattended_consequence.name!r}"
         )
+    # protected paths only grow down the tree
+    lifted = set(parent_policy.denied_write_paths) - set(child_policy.denied_write_paths)
+    if lifted:
+        raise SpawnValidationError(
+            f"child lifts protected paths the parent holds: {sorted(lifted)}")
     # child depth < parent remaining depth
     if child_depth > parent_policy.max_child_depth:
         raise SpawnValidationError(
@@ -120,11 +126,16 @@ class ChildSpawner:
         parent_envelope: ExecutionEnvelope,
         intent_loop: IntentLoop,
         trace_events: list,
+        assignments: AssignmentBook | None = None,
+        eval_ref: str = "",
     ) -> tuple[str, LineageSummary]:
         """
         Validate and prepare everything needed to construct a child GovernedNode.
 
-        Returns (child_task, child_lineage).
+        Returns (child_task, child_lineage). With ``assignments``, the spawn
+        also starts an attempt at its task (``payload["task_id"]``, or a fresh
+        task named after the child) and records it in the spawn event; the
+        assignment is then ``assignments.state(task_id).assignment``.
         Raises ChildNotAllowedError or MaxDepthExceededError if denied.
 
         Child policy is NOT derived here — it is selected fresh by the child's
@@ -156,6 +167,13 @@ class ChildSpawner:
             ),
         )
 
+        assignment = None
+        if assignments is not None:
+            task_id = str(spawn_intent.payload.get("task_id") or f"task_{child_node_id}")
+            # raises ChildNotAllowedError(unfenced_predecessor) — the loop's gate
+            # already refused it; this is the check that holds under a batch
+            assignment = assignments.begin(task_id)
+
         # record spawn in trace
         trace_events.append(
             ChildSpawnedEvent(
@@ -167,6 +185,10 @@ class ChildSpawner:
                 context_fraction=parent_envelope.policy.child_context_fraction,
                 role=str(spawn_intent.payload.get("role") or ""),
                 executor_label=str(spawn_intent.payload.get("executor_label") or ""),
+                **({"task_id": assignment.task_id, "attempt": assignment.attempt,
+                    "epoch": assignment.epoch} if assignment is not None else {}),
+                # from the operator's role only — never from the spawn request
+                eval_ref=eval_ref,
             )
         )
 

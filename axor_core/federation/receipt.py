@@ -67,6 +67,9 @@ class FederationReceipt:
     nonce: str = ""                       # per-receipt unique token (replay defence)
     expires_at: float = 0.0               # unix epoch; 0 == no expiry (legacy)
     signature: bytes = b""                # Signer output over the payload
+    # when it was minted (plan F0): a gateway refuses one minted before it
+    # started, since its nonce cache did not live through the restart
+    issued_at: float = 0.0
 
 
 # The receipt binds to the value's canonical fingerprint (shared Ring-0 definition).
@@ -76,7 +79,7 @@ value_hash = content_fingerprint
 def _payload(
     peer_id: str, kernel_version: str, domain: str, algorithm: str,
     value_hash: str, sources: tuple[str, ...], sensitive: bool,
-    nonce: str, expires_at: float,
+    nonce: str, expires_at: float, issued_at: float,
 ) -> bytes:
     # Canonical, order-stable byte string. Sources are sorted so the signature is
     # independent of set iteration order. The algorithm is included so a receipt
@@ -87,7 +90,7 @@ def _payload(
     return (
         f"{peer_id}\x1f{kernel_version}\x1f{domain}\x1f{algorithm}"
         f"\x1f{value_hash}\x1f{src}\x1f{int(sensitive)}"
-        f"\x1f{nonce}\x1f{expires_at!r}"
+        f"\x1f{nonce}\x1f{expires_at!r}\x1f{issued_at!r}"
     ).encode()
 
 
@@ -102,9 +105,11 @@ def mint_receipt(
     sources = tuple(sorted(s.value for s in root.sources))
     algorithm = identity.signer.algorithm
     nonce = secrets.token_hex(16)
-    expires_at = (time.time() if now is None else now) + ttl_seconds
+    issued_at = time.time() if now is None else now
+    expires_at = issued_at + ttl_seconds
     payload = _payload(identity.peer_id, identity.kernel_version, identity.domain,
-                       algorithm, vh, sources, root.sensitive, nonce, expires_at)
+                       algorithm, vh, sources, root.sensitive, nonce, expires_at,
+                       issued_at)
     return FederationReceipt(
         peer_id=identity.peer_id,
         kernel_version=identity.kernel_version,
@@ -116,6 +121,7 @@ def mint_receipt(
         nonce=nonce,
         expires_at=expires_at,
         signature=identity.signer.sign(payload),
+        issued_at=issued_at,
     )
 
 
@@ -147,7 +153,8 @@ def verify_receipt(
     # Fail closed on a legacy unbound receipt: a modern receipt always carries a
     # nonce (replay defence) and an expiry (window bound). One missing either is
     # not replay-protected, so we refuse it rather than accept it as "unreplayable".
-    if not receipt.nonce or not receipt.expires_at:
+    if not receipt.nonce or not receipt.expires_at or not receipt.issued_at \
+            or receipt.issued_at > receipt.expires_at:
         return False
     _now = time.time() if now is None else now
     if _now > receipt.expires_at:
@@ -157,7 +164,7 @@ def verify_receipt(
     payload = _payload(
         receipt.peer_id, receipt.kernel_version, receipt.domain, receipt.algorithm,
         receipt.value_hash, tuple(receipt.sources), receipt.sensitive,
-        receipt.nonce, receipt.expires_at,
+        receipt.nonce, receipt.expires_at, receipt.issued_at,
     )
     return peer.verifier.verify(payload, receipt.signature)
 

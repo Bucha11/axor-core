@@ -9,12 +9,11 @@ careless fix could break.
 
 ## Status summary
 
-- **Done:** item 1 step 1 (EscalationManager extraction), item 2 (dead protocol
+- **Done:** item 1 (EscalationManager, then steps, dispatch and records), item 2 (dead protocol
   removal, scoped to classifier-only), item 3 (deferred lease/grant consumption),
   item 4 (bounded confidentiality-floor map), item 5 (spawn routed through the
   shared carrier gate).
-- **Deliberately not done:** item 1 step 2 (telemetry extraction) — low value, see
-  note; item 6 (in-core SSRF host residuals) — documented in governance-model §7,
+- **Deliberately not done:** item 6 (in-core SSRF host residuals) — documented in governance-model §7,
   the code option stays opt-in by design.
 
 ---
@@ -35,19 +34,19 @@ is the remaining structural debt.
 1. **DONE** — `EscalationManager` (`node/escalation.py`): grants + leases + flood
    guard + `grant_from_intent` + `resolve`/`evaluate` + `covers`. The loop delegates;
    intent_loop dropped 1369→~1190. Unit-tested directly.
-2. **NOT DONE (low value)** — token/telemetry recording into a `_LoopTelemetry`
-   helper. Skipped on purpose: the trace helpers (`_record_token_event`,
+2. **DONE differently (see 4)** — token/telemetry recording into a `_LoopTelemetry`
+   helper. Not as a separate object: the trace helpers (`_record_token_event`,
    `SinkDensityEvent` emission, `_record_degradation_signal`, `_run_trajectory_observers`)
    are already small cohesive methods, and a helper would have to thread
    `trace_events` + `normalizer` + `degradation_engine` + `taint_engine` and would
    pull the genuinely loop-coupled degradation glue into a "telemetry" class — more
    indirection than cleanup. Revisit only if these grow.
 3. **DONE** — spawn now routes through the shared `carrier_gate` (see item 5).
-4. Target `< 700` lines was **not** reached and is not realistically reachable
-   without splitting `_resolve_tool_intent`'s gate cascade itself — which is high
-   risk for low marginal benefit now that the gate *logic* already lives in
-   `policy/gates.py`. The file is meaningfully better; further splitting is not
-   worth the hot-path risk.
+4. **DONE** — `_resolve_tool_intent` is a list of named steps (none over 100 lines).
+   `IntentLoop` keeps the loop; its base classes hold the rest: `call_gates.py`,
+   `standing_gates.py`, `call_execution.py`, `dispatch.py`, `loop_records.py`. The file
+   went 2058→~530 lines. Left as it was: `__init__` (234 lines, mostly the comments on
+   its fields).
 
 **Guardrail (followed):** full suite + `lint-imports` + determinism sweep green
 after each extraction; no behaviour change mixed into the move commits.

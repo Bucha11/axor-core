@@ -179,7 +179,8 @@ def test_one_peer_cannot_burn_another_peers_nonce():
     from axor_core.federation import HmacSigner
     signer = HmacSigner(b"peerB-secret-key".ljust(32, b"x"))
     payload = _payload(rB.peer_id, rB.kernel_version, rB.domain, rB.algorithm,
-                       rB.value_hash, tuple(rB.sources), rB.sensitive, rB.nonce, rB.expires_at)
+                       rB.value_hash, tuple(rB.sources), rB.sensitive, rB.nonce, rB.expires_at,
+                       rB.issued_at)
     rB = dataclasses.replace(rB, signature=signer.sign(payload))
 
     gw = FederationGateway(
@@ -226,3 +227,19 @@ def test_unknown_source_label_does_not_restore_clean():
     # restore_root on an unknown-only source set degrades to untrusted, not clean.
     root = restore_root(tampered)
     assert root.is_tainted is True
+
+
+def test_f0_a_receipt_minted_before_a_gateway_restart_is_refused() -> None:
+    import time
+
+    from axor_core.federation.gateway import CLOCK_GRACE_S
+
+    val = "value across a restart"
+    receipt = mint_receipt(val, CausalRoot.constant(), _identity())
+    first = _gateway(_peer())
+    first.receive(val, receipt)
+    restarted = FederationGateway(peers={"peerA": _peer()}, compatible_kernels={KERNEL},
+                                  federated_domains={DOMAIN},
+                                  started_at=time.time() + CLOCK_GRACE_S + 1)
+    with pytest.raises(FederationError, match="before this gateway started"):
+        restarted.receive(val, receipt)

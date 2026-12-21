@@ -54,6 +54,41 @@ def path_matches_allowlist(path: str, allowed_paths: Sequence[str]) -> bool:
     return any(path_within(path, root) for root in allowed_paths)
 
 
+def write_denied(path: str, denied: Sequence[str], root: str = "") -> str | None:
+    """The protected entry ``path`` falls under, or None (plan E2: eval paths
+    out of the worker's reach). Paths are read from ``root`` (the workspace;
+    the process's cwd when empty). An entry with a slash is a path from the
+    root — that file and everything under it; an absolute entry is itself. A
+    bare name (``tests``, ``conftest.py``) is any component of the path below
+    the root, so a ``conftest.py`` in any folder is protected — and a folder
+    above the root named ``tests`` is not. A path outside the root is read
+    whole (fails closed)."""
+    if not path or not denied:
+        return None
+    base = resolve_path(root or os.getcwd())
+    try:
+        full = resolve_path(str(base / os.path.expanduser(path)))
+    except (ValueError, OSError):
+        return denied[0]
+    try:
+        rel = full.relative_to(base).as_posix()
+    except ValueError:
+        rel = full.as_posix().lstrip("/")
+    parts = rel.split("/")
+    for entry in denied:
+        if os.path.isabs(entry):
+            if path_within(str(full), entry):
+                return entry
+            continue
+        spec = entry.strip("/")
+        if "/" in spec:
+            if rel == spec or rel.startswith(spec + "/"):
+                return entry
+        elif spec in parts:
+            return entry
+    return None
+
+
 def paths_within(candidate_paths: Sequence[str], allowed_paths: Sequence[str]) -> bool:
     """True only when every candidate path is contained by an allowed root."""
     return all(path_matches_allowlist(p, allowed_paths) for p in candidate_paths)

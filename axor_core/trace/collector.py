@@ -394,6 +394,17 @@ _KIND_ALLOWED_FIELDS: dict[TraceEventKind, set[str]] = {
     TraceEventKind.INTENT_DENIED: {"intent_kind", "reason"},
     TraceEventKind.CHILD_SPAWNED: {
         "child_node_id", "child_depth", "context_fraction",
+        "task_id", "attempt", "epoch", "eval_ref",
+    },
+    TraceEventKind.ASSIGNMENT_FENCED: {"task_id", "attempt", "epoch", "reason"},
+    TraceEventKind.ORPHAN_RESULT: {"task_id", "attempt", "child_node_id"},
+    TraceEventKind.CHILD_ACCEPTED: {
+        "child_node_id", "task_id", "attempt", "eval_ref", "artifact_digest",
+        "observed_output_digest", "reason",
+    },
+    TraceEventKind.CHILD_REJECTED: {
+        "child_node_id", "task_id", "attempt", "eval_ref", "artifact_digest",
+        "observed_output_digest", "reason", "on_reject",
     },
     TraceEventKind.TOKENS_SPENT: {
         "input_tokens", "output_tokens", "tool_tokens",

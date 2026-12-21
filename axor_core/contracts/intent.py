@@ -17,6 +17,7 @@ class IntentKind(str, Enum):
     EXPORT           = "export"            # export intermediate result
     EXPAND_CONTEXT   = "expand_context"    # request more context visibility
     ESCALATE_POLICY  = "escalate_policy"   # request scoped capability grant
+    SEND_MESSAGE     = "send_message"      # send a value to another node
 
 
 @dataclass(frozen=True)

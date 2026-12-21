@@ -63,3 +63,11 @@ class ControlDirectives(Protocol):
         """The operator's current call cap, or None for none. The kernel
         enforces the LOWER of this and its own configured cap."""
         ...
+
+    def level_floor(self) -> int | None:
+        """The lowest degradation level (``DegradationLevel`` value) the
+        operator holds this node at, or None. The adapter only ever raises it
+        (plan G7); the kernel runs at the HIGHER of this and its own level,
+        observe mode included — an operator's floor is a command, not a
+        detection."""
+        ...

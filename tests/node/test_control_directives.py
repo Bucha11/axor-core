@@ -51,6 +51,9 @@ class Directives:
     def budget_cap_calls(self) -> int | None:
         return self.cap
 
+    def level_floor(self) -> int | None:
+        return None
+
 
 def _frag(mark: str, content: str = "x", source: str | None = None) -> ContextFragment:
     return ContextFragment(kind="tool_result", content=content, token_estimate=4,

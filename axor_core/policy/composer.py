@@ -113,7 +113,7 @@ class PolicyComposer:
                 # cannot survive and the workspace cannot widen the policy.
                 # An empty intersection means the two allowlists are DISJOINT.
                 # Empty is not a deny-all sentinel downstream — every consumer
-                # (the filesystem gate in node/intent_loop, _restrict_allowed_paths,
+                # (the filesystem gate in node/standing_gates, _restrict_allowed_paths,
                 # LeaseValidator.check_path_allowed) reads an empty tuple as "no
                 # path restriction", so returning it here would drop the ceiling
                 # altogether and widen BOTH operands. Fall back to the operator
@@ -269,6 +269,10 @@ class PolicyComposer:
             child_policy.allowed_paths, parent_policy.allowed_paths
         )
 
+        # denied_write_paths: a child protects at least what its parent does
+        denied_write_paths = tuple(dict.fromkeys(
+            (*parent_policy.denied_write_paths, *child_policy.denied_write_paths)))
+
         # escalation_policy: child cannot escalate if parent forbids it;
         # grantable_tools is capped to parent's ceiling; numeric limits take the min.
         escalation_policy = _restrict_escalation(
@@ -287,6 +291,7 @@ class PolicyComposer:
             allowed_passthrough_commands=passthrough,
             allow_model_switch=allow_model_switch,
             allowed_paths=allowed_paths,
+            denied_write_paths=denied_write_paths,
             escalation_policy=escalation_policy,
             max_unattended_consequence=max_unattended_consequence,
         )

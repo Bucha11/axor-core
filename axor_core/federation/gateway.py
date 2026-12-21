@@ -36,6 +36,9 @@ class FederationLevel(str, Enum):
     L2 = "l2"   # provenance restored
 
 
+CLOCK_GRACE_S = 30.0
+
+
 class FederationGateway:
     """Local federation policy: which peers are trusted, which kernel versions are
     compatible, and which domains are federated. Each session/tenant owns one."""
@@ -45,6 +48,7 @@ class FederationGateway:
         peers: dict[str, FederationPeer] | None = None,
         compatible_kernels: frozenset[str] | set[str] | None = None,
         federated_domains: frozenset[str] | set[str] | None = None,
+        started_at: float | None = None,
     ) -> None:
         self._peers = dict(peers or {})
         self._compatible_kernels = frozenset(compatible_kernels or ())
@@ -56,6 +60,12 @@ class FederationGateway:
         # receive so the set stays bounded by the live-receipt window, not session
         # length.
         self._seen_nonces: dict[tuple[str, str], float] = {}
+        # The cache lives in memory only, so a receipt minted before this
+        # gateway started may have been consumed by its predecessor: refused
+        # (plan F0; decidable, nothing to persist). The grace is for the
+        # peers' clocks; a replay inside it right across a restart is the
+        # remaining window.
+        self._started_at = time.time() if started_at is None else started_at
 
     def receive(
         self,
@@ -86,6 +96,11 @@ class FederationGateway:
         # have already consumed (a captured receipt re-presented to re-launder a
         # value's provenance). verify_receipt has already guaranteed a non-empty
         # nonce and a bounded expiry, so the cache key and prune horizon are sound.
+        if receipt.issued_at < self._started_at - CLOCK_GRACE_S:
+            raise FederationError(
+                f"receipt from peer {peer_id!r} minted before this gateway started "
+                "(its nonce may have been consumed before a restart)"
+            )
         now_ts = time.time()
         self._prune_nonces(now_ts)
         key = (peer_id, receipt.nonce)

@@ -80,8 +80,19 @@ class TaintEngine:
     Thread-safety: not thread-safe. Each session has its own instance.
     """
 
+    def released_once(self, key: tuple) -> bool:
+        """True the first time ``key`` is released in this engine."""
+        if key in self._releases:
+            return False
+        self._releases.add(key)
+        return True
+
     def __init__(self, node_id: str = "", integrity_default: str = "context",
                  integrity_origins: str = "any-trusted") -> None:
+        # declassifications already applied here, by (doc_id, seq, signer serial):
+        # each releases once — a replay would take another count off fragments
+        # it shares with values nobody declassified
+        self._releases: set[tuple] = set()
         if integrity_default not in INTEGRITY_DEFAULTS:
             raise ValueError(
                 f"unknown integrity_default {integrity_default!r}; expected one of "
@@ -298,6 +309,40 @@ class TaintEngine:
         raise TaintClearanceError(
             "worker attempted to clear taint — only governance may do this"
         )
+
+    def declassify_value(self, content: object, authority: GovernanceAuthority) -> int:
+        """Release ``content`` from the per-value ledger and lift the floor for
+        that exact secret — and nothing more (plan T1). Unlike
+        :meth:`endorse_value` the value is NOT registered as trusted: in
+        context mode an egress sink stays judged by the context, so a
+        declassified file's addresses and tokens do not become destinations.
+        Traced as ``taint_cleared``."""
+        if not _is_valid_governance_authority(authority):
+            self.refuse_clearance(getattr(authority, "authority_id", "") or "unknown")
+            raise TaintClearanceError("declassification requires a GovernanceAuthority")
+        self._outstanding.pop(content_fingerprint(content), None)
+        removed = self._ledger.unregister(content)
+        self._pending_events.append(TaintClearedEvent(
+            kind=TraceEventKind.TAINT_CLEARED,
+            node_id=self._node_id,
+            sequence=len(self._pending_events),
+            cleared_by=authority.authority_id,
+            authority_type=authority.authority_type,
+            reason_code=f"declassify:{authority.reason_code}",
+            audit_id=authority.audit_id,
+        ))
+        return removed
+
+    def refuse_clearance(self, attempted_by: str) -> None:
+        """Trace a release that was asked for and refused (plan T1: an unsigned
+        or invalid declassification) — refused releases are recorded, not
+        silent."""
+        self._pending_events.append(TaintClearanceAttemptedEvent(
+            kind=TraceEventKind.TAINT_CLEARANCE_ATTEMPTED,
+            node_id=self._node_id,
+            sequence=len(self._pending_events),
+            attempted_by=str(attempted_by)[:200] or "unknown",
+        ))
 
     def clear_by_governance(self, authority: GovernanceAuthority) -> None:
         """Clear ALL per-value provenance under governance authority.
