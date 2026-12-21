@@ -229,10 +229,11 @@ class ProgramGateway:
                           held.history if held else [], previous)
 
     def renew(self, workstream: str, task: Assignment, *, now: float) -> bool:
-        """The member answered for the leg's own ``task``, within its lease:
-        the lease runs on. A late word from a fenced attempt renews nothing."""
+        """The member answered for the leg's own ``task``: the lease runs on,
+        also when it had lapsed and nobody moved the work yet (a laptop that
+        slept). A late word from a fenced attempt renews nothing."""
         leg = self.legs.get(workstream)
-        if leg is None or leg.status != LIVE or leg.task != task or now >= leg.lease_until:
+        if leg is None or leg.status != LIVE or leg.task != task:
             return False
         lease = self.program.members[leg.member].lease_hours * 3600
         leg.lease_until = max(leg.lease_until, now + lease)
