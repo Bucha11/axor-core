@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.13.13 — unreleased
+
+### Added
+
+- **Swarms and programs of coding agents.** An org's root, certificates and freshness (`kernel/org.py`); a signed swarm spec with commands that only narrow it (`kernel/swarm.py`); a signed program: workstreams, their gates and reviews (`kernel/program.py`), its gateway and leases (`federation/program_gateway.py`).
+
+### Changed
+
+- The intent loop is split by what each part does (`node/call_gates.py`, `dispatch.py`, `standing_gates.py`, `loop_records.py`, `call_execution.py`); the order of its gates is unchanged.
+
 ## 0.13.12 — 2026-12-20
 
 ### Fixed
