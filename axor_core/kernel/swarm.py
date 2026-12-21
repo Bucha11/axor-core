@@ -62,6 +62,7 @@ RUNTIME_PROVIDERS = {
     "qwen-code": frozenset({"qwen", "openrouter", "deepseek", "openai-compatible"}),
 }
 ACCOUNT_CLASSES = frozenset({"subscription", "api"})
+FOCUS_MAX = 2000
 _VARIANT_KEYS = frozenset({"runtime", "provider", "model", "account_class"})
 _MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,127}$")
 
@@ -253,8 +254,12 @@ def parse_spec(body: Mapping, seq: int) -> SwarmSpec | Refusal:
                 if not _NAME.match(str(variant)):
                     raise ValueError(f"lane {name}: variant {str(variant)[:40]!r} is a name")
                 reps[str(variant)] = _int(n, f"lane {name} replicas", MAX_REPLICAS)
+            focus = raw.get("focus", "")
+            if not isinstance(focus, str) or len(focus) > FOCUS_MAX:
+                # never cut: what is shown before signing is what its agents are told
+                raise ValueError(f"lane {name}: focus is text, at most {FOCUS_MAX} characters")
             lanes[str(name)] = Lane(
-                name=str(name), replicas=reps, focus=str(raw.get("focus", ""))[:2000],
+                name=str(name), replicas=reps, focus=focus,
                 open_prs=_int(raw.get("open_prs", 0), f"lane {name} open_prs", MAX_REPLICAS),
                 open_prs_per_agent=_int(raw.get("open_prs_per_agent", 1),
                                         f"lane {name} open_prs_per_agent", 100))
