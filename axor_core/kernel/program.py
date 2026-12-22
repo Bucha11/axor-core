@@ -52,7 +52,7 @@ _MEMBER_KEYS = frozenset({"operator", "mode", "workstreams", "caps", "gate", "le
 _CAP_KEYS = frozenset({"max_replicas_total", "max_sessions", "usd_per_hour"})
 _HOST = sw._HOST
 MAX_ITEMS = 256
-MAX_FEATURE = 4000
+MAX_FEATURE = 24_000                    # a whole GitHub issue, and what was said of it since
 DEFAULT_LEASE_HOURS = 8
 
 
