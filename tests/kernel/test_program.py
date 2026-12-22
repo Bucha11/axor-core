@@ -191,5 +191,5 @@ def test_pg1_a_workstream_s_own_checks_and_questions_are_signed_in_its_gate() ->
                       ({"checks": {"ui": ["true"]}}, "no workstream"),
                       ({"asks": {"api": [{"q": "?"}]}}, "'a'"),
                       ({"asks": {"api": [{"q": "?", "a": " "}]}}, "expected answer"),
-                      ({"feature": "x" * 4001}, "4000")):
+                      ({"feature": "x" * 24_001}, "24000")):
         assert said in (pg.single_swarm_holds("auth", **{**say, **bad}) or ""), bad

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.13.14 — 2026-12-22
+
+### Changed
+
+- A program's feature takes up to 24,000 characters (was 4,000): a whole GitHub issue and what was said of it since.
+
 ## 0.13.13 — 2026-12-22
 
 ### Added
