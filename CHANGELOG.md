@@ -17,6 +17,8 @@
 
 - **A held host no longer stops its whole pool.** With one host of a swarm paused, draining or stopped, new agents were still placed on it when it had the most room, and then nothing started anywhere. It is now passed over. An agent that ran on the held host does not move to another; an order that never ran does.
 
+- **A review opens a piece only by the word of another member who may hold it.** In a program of one member the reviewer spoke for every workstream, so any approved change could go into another piece's files. No review of the author's own member opens another piece now; a member who holds every workstream may still change a declared interface in its own files.
+
 ## 0.13.14 — 2026-12-22
 
 ### Changed
