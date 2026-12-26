@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **A swarm's slot goes back to the host it ran on.** Its next attempt went to the host with the most room, so slots moved between computers for no reason, and a full swarm waited up to 16 minutes for the lease of the agent before. A recycled slot takes its own place, on a full host too.
+
+### Fixed
+
+- **A held host no longer stops its whole pool.** With one host of a swarm paused, draining or stopped, new agents were still placed on it when it had the most room, and then nothing started anywhere. It is now passed over. An agent that ran on the held host does not move to another; an order that never ran does.
+
 ## 0.13.14 — 2026-12-22
 
 ### Changed

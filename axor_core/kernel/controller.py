@@ -11,8 +11,12 @@ host capacity) and returns trace events.
 * ``slot_recycle``: a live attempt reached its lifetime, or a ``recycle``
   command selected it. The slot then starts a fresh attempt.
 
-A slot outlives its agents (M3). Placement goes to the host in the spec's pools
-with the most free capacity, and never to a gate host. A decision is a pure
+A slot outlives its agents (M3). Its next attempt goes back to the host the
+last one ran on, when that host has room: the host itself ends the attempt
+before, where any other host waits until that one's lease is over. Otherwise
+placement goes to the host in the spec's pools with the most free capacity,
+never to a gate host nor to one where a command holds it. A slot held where it
+ran does not move to another host. A decision is a pure
 function of its inputs, so replaying a run's inputs reproduces every
 ``slot_*`` event. The controller decides; it signs nothing. Every effect is an
 order that the client's signer checks against the spec (M13).
@@ -86,32 +90,26 @@ def reconcile(eff: Effective, slots: list[Slot], hosts: list[Host], now: float, 
     free = {h.host: h.free for h in hosts if h.pool in spec.pools and not h.gate}
     life = spec.lifetime
 
-    def place() -> str | None:
-        if not free:
-            return None
-        host = min(free, key=lambda h: (-free[h], h))
-        if free[host] <= 0:
-            return None
-        free[host] -= 1
-        return host
-
-    def spawn(slot: str, lane: str, variant: str, attempt: int, cohort: str = "") -> None:
-        host = place()
-        if host is None:
+    def spawn(slot: str, lane: str, variant: str, attempt: int, cohort: str = "",
+              back_to: str = "", in_place: bool = False) -> None:
+        """``back_to``: the host its last attempt ran on; ``in_place``: that
+        one still runs there, so its own place is the next one's."""
+        labels = {h: _labels(spec, slot, lane, variant, h, attempt, cohort) for h in free}
+        # a command that holds it on one host leaves the others: a paused
+        # host is passed over and never stands for the whole pool
+        may = [h for h in free if not holds(eff, labels[h]) & _NOT_RUNNING]
+        room = [h for h in may if free[h] > 0 or (in_place and h == back_to)]
+        if not room:
             out.unplaced.append({"slot": slot, "lane": lane, "variant": variant,
-                                 "attempt": attempt})
+                                 "attempt": attempt,
+                                 **({"held": True} if free and not may else {})})
             return
-        labels = _labels(spec, slot, lane, variant, host, attempt, cohort)
-        if holds(eff, labels) & _NOT_RUNNING:
-            # held where it would run (a stopped slot, a paused cohort): it
-            # does not escape by moving to another host
-            free[host] += 1
-            out.unplaced.append({"slot": slot, "lane": lane, "variant": variant,
-                                 "attempt": attempt, "held": True})
-            return
+        host = back_to if back_to in room else min(room, key=lambda h: (-free[h], h))
+        if not (in_place and host == back_to):
+            free[host] -= 1
         out.events.append({"kind": "slot_spawn", "slot": slot, "lane": lane,
                            "variant": variant, "attempt": attempt, "host": host,
-                           "labels": labels})
+                           "labels": labels[host]})
 
     # one attempt per slot: the newest; an older one still reporting is fenced
     newest: dict[str, Slot] = {}
@@ -172,9 +170,13 @@ def reconcile(eff: Effective, slots: list[Slot], hosts: list[Host], now: float, 
                                        "reason": "lifetime" if expired else "command"})
                 else:
                     continue
-                # the slot's next attempt: not while it is paused or draining
-                if not held & _NOT_RUNNING:
-                    spawn(s.slot, lane_name, variant, s.attempt + 1, s.cohort)
+                # The slot's next attempt: not while it is paused or draining
+                # where it ran. One that never ran there (its order was not
+                # signed) has nothing to stay for: spawn looks at each host.
+                never_ran = dead and not s.started
+                if never_ran or not held & _NOT_RUNNING:
+                    spawn(s.slot, lane_name, variant, s.attempt + 1, s.cohort,
+                          back_to="" if never_ran else s.host, in_place=not dead)
             if state.held & _NOT_RUNNING:
                 continue
             taken = {s.slot for s in live}
