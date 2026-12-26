@@ -211,7 +211,7 @@ class PeerTaskServer:
             except ValueError as e:
                 return 400, {"refused": str(e)}
             with self._lock:
-                why = "the task is not running" if task.status == "cancelled" else \
+                why = "the task is not running" if task.status != "running" else \
                     self._gw.renewed(task.inbound, env, now=self._clock())
             if why is not None:
                 return 403, {"refused": why}

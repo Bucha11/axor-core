@@ -273,6 +273,10 @@ class SwarmGateway:
         until = self.lease_until(task)
         return until is not None and now >= until
 
+    def stands_until(self, task: InboundTask, until: float) -> None:
+        """A task's lease as another process here keeps it (the gateway that is renewed)."""
+        self._until[(task.peer, task.origin)] = until
+
     def renewed(self, task: InboundTask, env: MessageEnvelope, *, now: float) -> str | None:
         """The sender's word that it still stands behind its task; or why not."""
         key, v = (task.peer, task.origin), env.value

@@ -231,6 +231,8 @@ def test_who_is_not_heard_has_nothing_sent_for_it_until_it_is_heard_again(net) -
         net["b"].ask(net["c"], because=part)
     assert net["a"].to(net["b"]).renew(task)               # it is back: nothing was lost
     assert net["b"].to(net["c"]).renew(sent) and not net["c"].gw.lapsed(leaf, now=net.clock())
+    net["b"].gw.stands_until(part, net.clock.now + 5)      # as another process of b's keeps it
+    assert net["b"].gw.lease_until(part) == net.clock.now + 5
     net["a"].to(net["b"]).cancel(task)
     assert not net["a"].to(net["b"]).renew(task)
 
