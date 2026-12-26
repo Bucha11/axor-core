@@ -13,6 +13,8 @@ Covered scenarios:
 """
 from __future__ import annotations
 
+import dataclasses
+
 import pytest
 
 from axor_core.contracts.policy import (
@@ -136,8 +138,8 @@ def test_child_export_mode_cannot_exceed_parent():
         _validate_child_policy(child_policy_full, parent_policy, child_depth=1)
 
     # Child with same or more restrictive mode is fine
-    child_policy_summary = _policy(export_mode=ExportMode.SUMMARY)
+    child_policy_summary = dataclasses.replace(_policy(export_mode=ExportMode.SUMMARY), max_child_depth=2)
     _validate_child_policy(child_policy_summary, parent_policy, child_depth=1)  # OK
 
-    child_policy_restricted = _policy(export_mode=ExportMode.RESTRICTED)
+    child_policy_restricted = dataclasses.replace(_policy(export_mode=ExportMode.RESTRICTED), max_child_depth=2)
     _validate_child_policy(child_policy_restricted, parent_policy, child_depth=1)  # OK

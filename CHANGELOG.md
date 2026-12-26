@@ -2,8 +2,17 @@
 
 ## Unreleased
 
+### Added
+
+- **A task sent on between swarms says where it has been and how far it may go.** Its envelope carries the path (key ids, no names) and how often it may still be sent (4 times in all), signed by each sender about its own message. A swarm refuses a task that went through it already, or that may go no further. An envelope without this, from an older version, is taken as before and is not sent on; an older version takes the new envelope and reads over the route.
+- **A cancel reaches the last swarm that works on the task.** What was sent on for a task (`outbound(because=…)`, `HttpPeerTransport.submit(because=…)`) is fenced and cancelled with it. A peer that does not hear it has its lease run out.
+- **Nothing is sent on for a task whose sender is gone** (spec v2 Ch.4 §4c). A task stands 15 minutes after its sender was last heard (`renew`), and never longer than the task it is a part of. Past that nothing more goes out for it; when the sender is heard again it goes on. A task from an older version has no lease and is held as before.
+- **A swarm shows its card to the one it asks** (`HttpPeerTransport.greet`, `POST /card`), so both know whose the other is. `SwarmGateway.hold` takes a new revocation list or promotion and closes a peer whose certificates no longer hold.
+
 ### Changed
 
+- **`max_child_depth: N` gives N levels of children. This widens what a limit of 2 or more allows.** The limit goes down by one at each level, and the node's own depth was counted against it as well, so 3 gave 2 levels and 5 gave 3. Who wants the tree as it was sets the limit to the levels it had. 0 and 1 are as before.
+- A task refused because it came from outside now says so: it goes on only within one operator's swarms, or between two that an org admin joined with an `intra_promotion`.
 - **A swarm's slot goes back to the host it ran on.** Its next attempt went to the host with the most room, so slots moved between computers for no reason, and a full swarm waited up to 16 minutes for the lease of the agent before. A recycled slot takes its own place, on a full host too.
 
 - **A swarm's budgets are in tokens:** `budgets.tokens_total` and `tokens_per_hour`, the same two caps in the org ceiling, `tokens_per_hour` in a program member's caps and in a `throttle` command. An agent on a subscription has no price per run, so dollars limited nothing.

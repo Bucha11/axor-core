@@ -59,7 +59,7 @@ def declaration(peer_id: str, peer: Mapping) -> ld.PeerDeclaration:
         governance_attested=bool(peer.get("governance_attested")))
 
 
-def _card_holds(signed: Any, peer_id: str, key: str, now: float) -> str | None:
+def card_refused(signed: Any, peer_id: str, key: str, now: float) -> str | None:
     """Why the card does not hold for ``peer_id`` under the declared key."""
     try:
         body, sigs = signed["body"], signed["sigs"]
@@ -90,7 +90,7 @@ def channel(signed_card: Any, peer_id: str, peers: Mapping[str, Mapping],
     peer = peers.get(peer_id)
     if peer is None:
         return ld.establish_channel(None)
-    why = _card_holds(signed_card, peer_id, str(peer.get("public_key", "")), now)
+    why = card_refused(signed_card, peer_id, str(peer.get("public_key", "")), now)
     if why is not None:
         return ld.ChannelGrant(peer_id, ld.L0, False, None, (why, "card_failed_l0"))
     body = signed_card["body"]

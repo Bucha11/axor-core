@@ -35,18 +35,23 @@ def _policy(**kw) -> ExecutionPolicy:
     return ExecutionPolicy(**defaults)
 
 
+def _child(**kw) -> ExecutionPolicy:
+    """A policy as composed one level down: one level less below it."""
+    return _policy(**{"max_child_depth": 2, **kw})
+
+
 # ── allow_write escalation ─────────────────────────────────────────────────────
 
 def test_child_allow_write_denied_when_parent_forbids():
     parent = _policy(tool_policy=ToolPolicy(allow_write=False))
-    child = _policy(tool_policy=ToolPolicy(allow_write=True))
+    child = _child(tool_policy=ToolPolicy(allow_write=True))
     with pytest.raises(SpawnValidationError, match="allow_write"):
         _validate_child_policy(child, parent, child_depth=1)
 
 
 def test_child_allow_write_permitted_when_parent_allows():
     parent = _policy(tool_policy=ToolPolicy(allow_write=True))
-    child = _policy(tool_policy=ToolPolicy(allow_write=True))
+    child = _child(tool_policy=ToolPolicy(allow_write=True))
     _validate_child_policy(child, parent, child_depth=1)  # no exception
 
 
@@ -54,7 +59,7 @@ def test_child_allow_write_permitted_when_parent_allows():
 
 def test_child_allow_bash_denied_when_parent_forbids():
     parent = _policy(tool_policy=ToolPolicy(allow_bash=False))
-    child = _policy(tool_policy=ToolPolicy(allow_bash=True))
+    child = _child(tool_policy=ToolPolicy(allow_bash=True))
     with pytest.raises(SpawnValidationError, match="allow_bash"):
         _validate_child_policy(child, parent, child_depth=1)
 
@@ -63,7 +68,7 @@ def test_child_allow_bash_denied_when_parent_forbids():
 
 def test_child_allow_spawn_denied_when_parent_forbids():
     parent = _policy(tool_policy=ToolPolicy(allow_spawn=False))
-    child = _policy(tool_policy=ToolPolicy(allow_spawn=True))
+    child = _child(tool_policy=ToolPolicy(allow_spawn=True))
     with pytest.raises(SpawnValidationError, match="allow_spawn"):
         _validate_child_policy(child, parent, child_depth=1)
 
@@ -72,13 +77,13 @@ def test_child_allow_spawn_denied_when_parent_forbids():
 
 def test_child_extra_allowed_subset_of_parent():
     parent = _policy(tool_policy=ToolPolicy(extra_allowed=("write_file",)))
-    child = _policy(tool_policy=ToolPolicy(extra_allowed=("write_file",)))
+    child = _child(tool_policy=ToolPolicy(extra_allowed=("write_file",)))
     _validate_child_policy(child, parent, child_depth=1)  # no exception
 
 
 def test_child_extra_allowed_exceeds_parent():
     parent = _policy(tool_policy=ToolPolicy(extra_allowed=("write_file",)))
-    child = _policy(tool_policy=ToolPolicy(extra_allowed=("write_file", "delete_file")))
+    child = _child(tool_policy=ToolPolicy(extra_allowed=("write_file", "delete_file")))
     with pytest.raises(SpawnValidationError, match="extra_allowed"):
         _validate_child_policy(child, parent, child_depth=1)
 
@@ -87,20 +92,20 @@ def test_child_extra_allowed_exceeds_parent():
 
 def test_child_less_restrictive_export_mode_denied():
     parent = _policy(export_mode=ExportMode.RESTRICTED)
-    child = _policy(export_mode=ExportMode.FULL)
+    child = _child(export_mode=ExportMode.FULL)
     with pytest.raises(SpawnValidationError, match="export_mode"):
         _validate_child_policy(child, parent, child_depth=1)
 
 
 def test_child_same_export_mode_allowed():
     parent = _policy(export_mode=ExportMode.FILTERED)
-    child = _policy(export_mode=ExportMode.FILTERED)
+    child = _child(export_mode=ExportMode.FILTERED)
     _validate_child_policy(child, parent, child_depth=1)  # no exception
 
 
 def test_child_more_restrictive_export_mode_allowed():
     parent = _policy(export_mode=ExportMode.SUMMARY)
-    child = _policy(export_mode=ExportMode.RESTRICTED)
+    child = _child(export_mode=ExportMode.RESTRICTED)
     _validate_child_policy(child, parent, child_depth=1)  # no exception
 
 
@@ -112,11 +117,14 @@ def test_child_depth_within_limit():
     _validate_child_policy(child, parent, child_depth=1)  # no exception
 
 
-def test_child_depth_exceeds_parent_max():
-    parent = _policy(max_child_depth=2)
-    child = _policy(max_child_depth=1)
-    with pytest.raises(SpawnValidationError, match="depth"):
-        _validate_child_policy(child, parent, child_depth=3)
+def test_what_is_left_below_is_counted_not_how_deep_the_node_is():
+    _validate_child_policy(_policy(max_child_depth=0), _policy(max_child_depth=1), child_depth=3)
+
+
+@pytest.mark.parametrize(("child", "parent"), [(2, 2), (3, 2), (0, 0)])
+def test_a_child_has_at_least_one_level_less_than_its_parent(child, parent):
+    with pytest.raises(SpawnValidationError, match="max_child_depth"):
+        _validate_child_policy(_policy(max_child_depth=child), _policy(max_child_depth=parent), child_depth=1)
 
 
 # ── SpawnValidationError is NOT AssertionError ─────────────────────────────────
@@ -124,7 +132,7 @@ def test_child_depth_exceeds_parent_max():
 def test_spawn_validation_error_not_assert_error():
     """SpawnValidationError must work even with python -O (assert removal)."""
     parent = _policy(tool_policy=ToolPolicy(allow_write=False))
-    child = _policy(tool_policy=ToolPolicy(allow_write=True))
+    child = _child(tool_policy=ToolPolicy(allow_write=True))
     exc = None
     try:
         _validate_child_policy(child, parent, child_depth=1)

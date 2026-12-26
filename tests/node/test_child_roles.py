@@ -254,3 +254,29 @@ def test_roles_are_plain_names_and_unique():
     with pytest.raises(ValueError):
         role_roster([ChildRole("a"), ChildRole("a")])
     assert set(role_roster([ChildRole("a"), ChildRole("b")])) == {"a", "b"}
+
+
+class _Deeper(Invokable):
+    """Starts one child of its own, as deep as it is let."""
+
+    def __init__(self) -> None:
+        self.depths: list[int] = []
+
+    async def stream(self, envelope) -> AsyncIterator[ExecutorEvent]:
+        self.depths.append(envelope.lineage.depth)
+        yield ExecutorEvent(kind=ExecutorEventKind.TOOL_USE, node_id=envelope.node_id,
+                            payload={"tool": "spawn_child", "args": {"task": DEEP}})
+        yield ExecutorEvent(kind=ExecutorEventKind.STOP, payload={"usage": {}}, node_id=envelope.node_id)
+
+
+DEEP = "refactor the entire repository, all modules across the whole codebase"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [0, 1, 2, 3])
+async def test_a_depth_limit_of_n_gives_n_levels_of_children(limit):
+    deeper = _Deeper()
+    sess = GovernedSession(executor=deeper, capability_executor=CapabilityExecutor(), child_executor=deeper,
+                           trace_config=TraceConfig(local_only=True, persist_inputs=False))
+    await sess.run(DEEP, policy=_federated(max_child_depth=limit))
+    assert deeper.depths == list(range(limit + 1))

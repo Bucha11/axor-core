@@ -79,6 +79,19 @@ class MessageEnvelope:
     assignment: Assignment | None = None
     # what kind of message it is, for a peer's L2 discount classes (plan F0)
     message_class: str = "default"
+    # the way of a task between swarms (Ch.4 §4c): the key ids of the gateways it
+    # went through, the sender's last; how many times it may be sent, this one
+    # included; for how long the sender stands behind it unless it renews. Signed
+    # apart, so a gateway that does not know the route still verifies the rest.
+    path: tuple[str, ...] = ()
+    hops: int = 0
+    lease_s: int = 0
+    route_signature: bytes = b""
+
+    def route_payload(self) -> bytes:
+        """What the route's signature covers: the route, bound to this message."""
+        return self.signed_payload() + (
+            f"\x1froute\x1f{','.join(self.path)}\x1f{self.hops}\x1f{self.lease_s}").encode()
 
     def signed_payload(self) -> bytes:
         """Canonical byte string the federation signature covers. Binds
