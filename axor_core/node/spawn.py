@@ -90,11 +90,14 @@ def _validate_child_policy(
     if lifted:
         raise SpawnValidationError(
             f"child lifts protected paths the parent holds: {sorted(lifted)}")
-    # child depth < parent remaining depth
-    if child_depth > parent_policy.max_child_depth:
+    # max_child_depth is what is left below a node: a child has at least one less
+    if parent_policy.max_child_depth < 1:
         raise SpawnValidationError(
-            f"child depth {child_depth} exceeds parent max_child_depth {parent_policy.max_child_depth}"
-        )
+            f"child at depth {child_depth}: its parent's max_child_depth leaves no level below it")
+    if child_policy.max_child_depth >= parent_policy.max_child_depth:
+        raise SpawnValidationError(
+            f"child max_child_depth {child_policy.max_child_depth} is not below its parent's "
+            f"{parent_policy.max_child_depth}")
 
 
 class ChildSpawner:

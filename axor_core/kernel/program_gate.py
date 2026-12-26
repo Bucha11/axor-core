@@ -6,9 +6,12 @@ over what it observed:
 
 - **Ownership (PG5).** Every changed file must be in the author's workstream.
   A file another workstream owns needs a review from that workstream's
-  holder. A file no workstream owns, or one the ceiling protects, is refused.
-  An interface a workstream exposes is the others' too: changing it needs
-  its owner and a review from another workstream ("both owners").
+  holder: another member. One member who holds both cannot open one of their
+  pieces to the other by a review of their own, so in a program of one member
+  every piece stays in its files. A file no workstream owns, or one the
+  ceiling protects, is refused. An interface a workstream exposes is the
+  others' too: changing it needs its owner and a review from another
+  workstream ("both owners"); a member who holds them all is both.
 - **The spec it ran under (PG2).** Work from an author whose spawn named a
   spec digest the program did not admit is refused.
 - **Claim against observation (PG4).** A member reports a gate reached; the
@@ -53,11 +56,20 @@ def owners_of(program: Program, path: str) -> set[str]:
     return {w.id for w in program.workstreams.values() if matches(path, w.paths)}
 
 
+def _holders(program: Program, workstream: str) -> set[str]:
+    w = program.workstreams.get(workstream)
+    return set() if w is None else {*w.members, w.fallback_member} - {""}
+
+
 def ownership(program: Program, workstream: str, changed: Iterable[str],
               reviewed_by: Iterable[str] = ()) -> list[str]:
     """Why the author's diff may not go in (empty: it may). ``reviewed_by``
-    are the workstreams whose holders approved the diff."""
-    reviews = set(reviewed_by) - {workstream}
+    are the workstreams whose holders approved the diff; one that nobody but
+    the author's own member may hold opens nothing."""
+    own = _holders(program, workstream)
+    reviews = {w for w in reviewed_by if w != workstream
+               and len(own | _holders(program, w)) > 1}
+    alone = len({m for w in program.workstreams for m in _holders(program, w)}) < 2
     out: list[str] = []
     for path in sorted(set(changed)):
         if matches(path, program.ceiling.protected_paths):
@@ -68,9 +80,12 @@ def ownership(program: Program, workstream: str, changed: Iterable[str],
             out.append(f"{path} is in no workstream")
         elif workstream not in owners and not owners & reviews:
             names = " or ".join(sorted(owners))
-            out.append(f"{path} is {names}'s: it needs a review from {names}")
+            out.append(f"{path} is {names}'s: " + (
+                "no other piece may change it" if all(
+                    len(own | _holders(program, o)) < 2 for o in owners)
+                else f"it needs a review from {names}"))
         for w in sorted(program.workstreams.values(), key=lambda w: w.id):
-            if matches(path, w.interfaces) and not (reviews | {workstream}) - {w.id}:
+            if not alone and matches(path, w.interfaces) and not (reviews | {workstream}) - {w.id}:
                 out.append(f"{path} is {w.id}'s interface: it needs both owners")
     return out
 

@@ -20,6 +20,7 @@ Both regressions here failed before the fix:
 from __future__ import annotations
 
 import itertools
+from dataclasses import replace
 
 import pytest
 
@@ -98,7 +99,7 @@ class TestParentCeiling:
         assert composed.max_unattended_consequence == ConsequenceClass.REVERSIBLE
         # and the defensive validator accepts what compose() produced
         _validate_child_policy(
-            composed, _policy("parent", ConsequenceClass.REVERSIBLE), child_depth=0
+            composed, replace(_policy("parent", ConsequenceClass.REVERSIBLE), max_child_depth=1), child_depth=1
         )
 
     def test_validator_rejects_an_over_ceiling_child(self):

@@ -14,11 +14,12 @@ SPEC = {
               "safety": {"replicas": 10, "open_prs": 5}},
     "template": {"id": "worker", "version": "7"},
     "pools": ["laptops"],
-    "budgets": {"usd_total": 500, "usd_per_hour": 20},
+    "budgets": {"tokens_total": 500_000, "tokens_per_hour": 20_000},
     "lifetime": {"turns": 200, "hours": 6},
-    "route_mode": "merge_gate",
-    "probe_rate": 0.05,
 }
+# signed by a version that took limits nothing acted on
+OLDER = {**SPEC, "budgets": {"usd_total": 500, "usd_per_hour": 20}, "route_mode": "merge_gate",
+         "probe_rate": 0.05, "flow": {"any": 1}}
 
 
 def _eff(seq: int = 3) -> sw.Effective:
@@ -39,9 +40,48 @@ def test_m1_a_spec_reads_strictly() -> None:
     for bad in ({**SPEC, "lanez": {}}, {**SPEC, "lanes": {}},
                 {**SPEC, "lanes": {"x": {"replicas": -1}}},
                 {**SPEC, "lanes": {"x": {"replicas": 1, "spawn": True}}},
-                {**SPEC, "route_mode": "yolo"}, {**SPEC, "probe_rate": 2},
+                {**SPEC, "budgets": {"tokens_total": 1.5}}, {**SPEC, "budgets": {"euro": 1}},
                 {**SPEC, "pools": []}, {**SPEC, "template": {"id": "w"}}):
         assert isinstance(sw.parse_spec(bad, 1), Refusal)
+
+
+@pytest.mark.parametrize(("over", "says"), [
+    ({"budgets": {"usd_total": 5}}, "usd_total"), ({"budgets": {"usd_per_hour": 5}}, "tokens_per_hour"),
+    ({"flow": {}}, "flow"), ({"probe_rate": 0.0}, "probe_rate"), ({"route_mode": "train"}, "route_mode")])
+def test_a_limit_nothing_enforces_is_not_signed(over, says) -> None:
+    got = sw.parse_spec({**SPEC, **over}, 1)
+    assert isinstance(got, Refusal) and says in got.reason
+
+
+def test_a_spec_signed_with_such_limits_is_still_read() -> None:
+    got = sw.parse_signed_spec({**OLDER, "kind": "spec", "org": "o"}, 4)
+    assert isinstance(got, sw.SwarmSpec) and got.seq == 4 and got.usd_per_hour == 20
+    assert got.tokens_total == got.tokens_per_hour == 0
+    assert "usd_total" in sw.not_enforced(OLDER) and not sw.not_enforced(SPEC)
+
+
+def test_a_lane_that_names_no_pr_limit_has_none() -> None:
+    eff = sw.effective(sw.parse_spec({**SPEC, "lanes": {"a": {"replicas": 2}, "b": {"replicas": 1, "open_prs": 0}}}, 3))
+    assert eff.lanes["a"].open_prs is eff.lanes["a"].open_prs_per_agent is None
+    assert eff.lanes["b"].open_prs == 0
+    down = sw.apply_command(eff, _cmd("throttle", {"lane": "a"}, {"open_prs": 3}))
+    assert down.lanes["a"].open_prs == 3
+    assert isinstance(sw.apply_command(down, _cmd("throttle", {"lane": "a"}, {"open_prs": 4}, doc="c2")), Refusal)
+
+
+def test_the_hourly_tokens_only_decrease_and_the_ceiling_holds_them() -> None:
+    down = sw.apply_command(_eff(), _cmd("throttle", {}, {"tokens_per_hour": 9_000}))
+    assert down.tokens_per_hour == 9_000 and _eff().tokens_per_hour == 20_000
+    for bad in (20_001, 0, 1.5):
+        assert isinstance(sw.apply_command(_eff(), _cmd("throttle", {}, {"tokens_per_hour": bad})), Refusal)
+    none = sw.effective(sw.parse_spec({k: v for k, v in SPEC.items() if k != "budgets"}, 3))
+    assert sw.apply_command(none, _cmd("throttle", {}, {"tokens_per_hour": 7})).tokens_per_hour == 7
+    ceiling = sw.parse_ceiling({"tokens_per_hour": 100, "tokens_total": 900})
+    for eff in (_eff(), none):                          # one with no limit of its own gets the org's
+        got = sw.cap(eff, ceiling)
+        assert (got.tokens_per_hour, got.spec.tokens_total) == (100, 900) and len(got.capped) == 2
+    assert sw.cap(_eff(), sw.parse_ceiling({"tokens_total": 10**9})).capped == []
+    assert isinstance(sw.parse_ceiling({"tokens_total": 0}), Refusal)
 
 
 def test_m5_a_command_raising_replicas_is_refused_a_lowering_one_applies() -> None:
@@ -55,8 +95,7 @@ def test_m5_a_command_raising_replicas_is_refused_a_lowering_one_applies() -> No
     assert eff.lanes["answers"].replicas["claude"] == 40          # the old state stands
 
 
-@pytest.mark.parametrize("params", [{"open_prs": 30}, {"usd_per_hour": 21},
-                                    {"open_prs_per_agent": 2}])
+@pytest.mark.parametrize("params", [{"open_prs": 30}, {"tokens_per_hour": 20_001}])
 def test_m5_throttle_only_lowers(params) -> None:
     assert isinstance(sw.apply_command(_eff(), _cmd("throttle", {"lane": "safety"}, params)),
                       Refusal)
@@ -101,6 +140,7 @@ def test_m5_a_finer_selector_holds_only_the_agents_it_matches() -> None:
     {**_cmd("stop"), "selector": []},
     _cmd("throttle", {"lane": "answers", "cohort": "c1"}, {"open_prs_per_agent": 0}),
     _cmd("throttle", {"lane": "answers"}, {"usd_per_hour": 1}),
+    _cmd("throttle", {"lane": "answers"}, {"tokens_per_hour": 1}),
     _cmd("scale_down", {"lane": "answers"}, {"replicas": {"Claude": 0}}),
     {**_cmd("pause"), "doc_id": ""},
     {**_cmd("pause"), "action": ["pause"]},
@@ -159,7 +199,7 @@ def test_h1_scale_down_by_variant_leaves_the_others() -> None:
 
 def test_o2_the_org_ceiling_narrows_a_swarm_and_never_widens_it() -> None:
     ceiling = sw.parse_ceiling({"max_replicas_per_lane": 5, "max_replicas_total": 6,
-                                "usd_per_hour": 10, "providers": ["anthropic", "openrouter"]})
+                                "tokens_per_hour": 10, "providers": ["anthropic", "openrouter"]})
     assert isinstance(ceiling, sw.Ceiling)
     eff = sw.effective(sw.parse_spec({**MIX, "lanes": {
         "a": {"replicas": {"claude": 4, "gpt": 3, "qwen": 3}},
@@ -167,10 +207,10 @@ def test_o2_the_org_ceiling_narrows_a_swarm_and_never_widens_it() -> None:
     got = sw.cap(eff, ceiling)
     assert got.lanes["a"].replicas == {"claude": 4, "gpt": 0, "qwen": 1}  # openai not allowed
     assert got.lanes["b"].replicas == {"claude": 1}                          # 6 in all
-    assert got.usd_per_hour == 10 and any("openai" in c for c in got.capped)
+    assert got.tokens_per_hour == 10 and any("openai" in c for c in got.capped)
     assert eff.lanes["a"].replicas["gpt"] == 3                              # its input stands
-    loose = sw.parse_ceiling({"max_replicas_per_lane": 1000, "usd_per_hour": 999})
-    assert sw.cap(eff, loose).lanes == eff.lanes and sw.cap(eff, loose).usd_per_hour == 20
+    loose = sw.parse_ceiling({"max_replicas_per_lane": 1000, "tokens_per_hour": 10**9})
+    assert sw.cap(eff, loose).lanes == eff.lanes and sw.cap(eff, loose).tokens_per_hour == 20_000
     # a spec with no variants runs nothing under a ceiling that names providers
     plain = sw.cap(sw.effective(sw.parse_spec(SPEC, 1)), ceiling)
     assert all(n == 0 for st in plain.lanes.values() for n in st.replicas.values())

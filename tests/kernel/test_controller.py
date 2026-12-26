@@ -2,6 +2,8 @@
 hosts report, in events a replay reproduces."""
 from __future__ import annotations
 
+import pytest
+
 from axor_core.kernel import swarm as sw
 from axor_core.kernel.controller import Host, Slot, reconcile
 
@@ -150,3 +152,78 @@ def test_h1_a_lane_mix_starts_exactly_its_counts_labelled_with_what_runs() -> No
     eff = sw.apply_command(_eff(mix), _cmd("pause", {"provider": "openai"}, "p1"))
     assert [e["labels"]["variant"] for e in reconcile(eff, [], hosts, now=0.0).events] == \
         ["claude", "claude"]
+
+
+def _on(slot, host, attempt=1, **kw):
+    """An attempt that ran on ``host`` and ended there, unless ``kw`` says otherwise."""
+    return Slot(f"answers/default/{slot}", "answers", "default", attempt, host,
+                **{"lease_until": 1e9, "heartbeat": 100.0, "started": 10.0, **kw})
+
+
+def _placed(rnd):
+    return [(e["slot"][-1], e["attempt"], e["host"]) for e in rnd.events if e["kind"] == "slot_spawn"]
+
+
+@pytest.mark.parametrize("action", ["pause", "drain", "stop"])
+def test_m5_a_held_host_is_passed_over_and_the_others_go_on(action) -> None:
+    hosts = [Host("h1", "laptops", 9), Host("h2", "laptops", 2)]      # h1 has the most room
+    eff = sw.apply_command(_eff(), _cmd(action, {"host": "h1"}, "p1"))
+    rnd = reconcile(eff, [], hosts, now=0.0)
+    assert _placed(rnd) == [("0", 1, "h2"), ("1", 1, "h2")]
+    # the third waits for room on h2: it is not held itself
+    assert [(u["slot"][-1], "held" in u) for u in rnd.unplaced] == [("2", False)]
+    both = sw.apply_command(eff, _cmd(action, {"host": "h2"}, "p2"))
+    alone = reconcile(both, [], hosts, now=0.0)
+    assert alone.events == [] and all(u["held"] for u in alone.unplaced)
+
+
+def test_m5_a_held_slot_or_cohort_never_holds_the_slots_after_it() -> None:
+    eff = sw.apply_command(_eff(), _cmd("pause", {"slot": "answers/default/0"}, "p1"))
+    rnd = reconcile(eff, [], HOSTS, now=0.0)
+    assert [s for s, _, _ in _placed(rnd)] == ["1", "2"]
+    assert [(u["slot"], u["held"]) for u in rnd.unplaced] == [("answers/default/0", True)]
+
+
+@pytest.mark.parametrize("action", ["pause", "drain", "stop"])
+def test_m5_a_slot_that_ran_on_a_held_host_does_not_move(action) -> None:
+    eff = sw.apply_command(_eff({**SPEC, "lanes": {"answers": {"replicas": 1}}}),
+                           _cmd(action, {"host": "h1"}, "p1"))
+    assert _placed(reconcile(eff, [_on(0, "h1", heartbeat=0.0)], HOSTS, now=1000.0)) == []
+
+
+def test_m5_an_order_a_pause_overtook_goes_to_another_host() -> None:
+    # placed on h1, refused by the signer for the pause: nothing ever ran there
+    eff = sw.apply_command(_eff({**SPEC, "lanes": {"answers": {"replicas": 1}}}),
+                           _cmd("pause", {"host": "h1"}, "p1"))
+    refused = _on(0, "h1", attempt=0, lease_until=0.0, heartbeat=0.0, started=0.0)
+    assert _placed(reconcile(eff, [refused], HOSTS, now=1000.0)) == [("0", 1, "h2")]
+    # paused as a slot, it waits on every host
+    slot = sw.apply_command(_eff({**SPEC, "lanes": {"answers": {"replicas": 1}}}),
+                            _cmd("pause", {"slot": refused.slot}, "p2"))
+    assert _placed(reconcile(slot, [refused], HOSTS, now=1000.0)) == []
+
+
+def test_m3_a_slot_goes_back_to_the_host_it_ran_on() -> None:
+    hosts = [Host("h1", "laptops", 1), Host("h2", "laptops", 9)]
+    ended = [_on(n, "h1", heartbeat=0.0) for n in range(3)]
+    # one place there: the first goes back, the others where there is room
+    assert _placed(reconcile(_eff(), ended, hosts, now=1000.0)) == \
+        [("0", 2, "h1"), ("1", 2, "h2"), ("2", 2, "h2")]
+    # not to a host that has no room, is gone, or where it never ran
+    full = [Host("h1", "laptops", 0), hosts[1]]
+    assert {h for _, _, h in _placed(reconcile(_eff(), ended, full, now=1000.0))} == {"h2"}
+    assert {h for _, _, h in _placed(reconcile(_eff(), ended, hosts[1:], now=1000.0))} == {"h2"}
+    never = [_on(n, "h1", heartbeat=0.0, started=0.0) for n in range(3)]
+    assert {h for _, _, h in _placed(reconcile(_eff(), never, hosts, now=1000.0))} == {"h2"}
+
+
+def test_m3_a_recycled_slot_takes_its_own_place_on_a_full_host() -> None:
+    old = [_on(0, "h1", turns=100), _on(1, "h1"), _on(2, "h2")]
+    hosts = [Host("h1", "laptops", 0), Host("h2", "laptops", 1)]
+    assert _placed(reconcile(_eff(), old, hosts, now=110.0)) == [("0", 2, "h1")]
+    # and takes no place from another
+    more = _eff({**SPEC, "lanes": {"answers": {"replicas": 4}}})
+    one = [Host("h1", "laptops", 1), Host("h2", "laptops", 0)]
+    assert _placed(reconcile(more, old, one, now=110.0)) == [("0", 2, "h1"), ("3", 1, "h1")]
+    # a host that left the pools keeps none of its own
+    assert _placed(reconcile(_eff(), old, [hosts[1]], now=110.0)) == [("0", 2, "h2")]

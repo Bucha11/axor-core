@@ -14,7 +14,7 @@ from tests.kernel.test_program import body
 SPEC = {"swarm": "bob-swarm", "lanes": {"ui": {"replicas": {"codex": 2}}},
         "variants": {"codex": {"runtime": "codex", "provider": "openai"}},
         "template": {"id": "w", "version": "1"}, "pools": ["laptop"],
-        "budgets": {"usd_total": 50, "usd_per_hour": 5}}
+        "budgets": {"tokens_total": 50, "tokens_per_hour": 5}}
 
 
 def _program(**caps) -> pg.Program:
@@ -45,15 +45,18 @@ def test_pg12_a_wider_program_version_widens_no_member() -> None:
     # the owner widens the program: the member still runs what it signed, no more
     after = sw.cap(sw.effective(spec), pg.member_ceiling(wide, wide.members["bob"]))
     assert after.lanes["ui"].replicas == {"codex": 2}            # its own spec, not 50
-    assert after.usd_per_hour <= spec.usd_per_hour
+    assert after.tokens_per_hour <= spec.tokens_per_hour
 
 
 def test_pg12_a_member_s_cap_holds_whatever_the_program_ceiling_says() -> None:
-    p = _program(max_replicas_total=1, usd_per_hour=1)
+    p = _program(max_replicas_total=1, tokens_per_hour=1)
     wide = dataclasses.replace(p.ceiling, swarm=dataclasses.replace(
-        p.ceiling.swarm, max_replicas_total=None, usd_per_hour=None))
+        p.ceiling.swarm, max_replicas_total=None, tokens_per_hour=None))
     c = pg.member_ceiling(dataclasses.replace(p, ceiling=wide), p.members["bob"])
-    assert (c.max_replicas_total, c.usd_per_hour) == (1, 1)
+    assert (c.max_replicas_total, c.tokens_per_hour) == (1, 1)
+    spec = sw.parse_spec(SPEC, 1)
+    said = pg.fits(spec, p, p.members["bob"])
+    assert "tokens_per_hour 5, over 1" in said, said
 
 
 def test_pg12_the_owner_s_command_never_reaches_a_member_s_own_work() -> None:
@@ -62,3 +65,14 @@ def test_pg12_the_owner_s_command_never_reaches_a_member_s_own_work() -> None:
     assert not pc.selects(p, cmd, {"member": "bob", "lane": "ui"})
     assert not pc.selects(p, cmd, {"program": "other", "member": "bob"})
     assert pc.selects(p, cmd, {"program": "auth", "member": "bob"})
+
+
+def test_a_program_names_the_limits_nothing_enforces_before_it_is_signed() -> None:
+    b = body()
+    b["ceiling"]["usd_total"] = 5
+    b["members"]["bob"]["caps"] = {"max_sessions": 2, "usd_per_hour": 1}
+    said = pg.not_enforced(b)
+    assert "usd_total" in said and "bob: usd_per_hour" in said and "max_sessions" not in said
+    assert isinstance(pg.parse_program(b), pg.Program)       # one signed before is still read
+    b["members"]["bob"]["caps"], b["ceiling"] = {"tokens_per_hour": 9}, {"max_replicas_total": 3}
+    assert pg.not_enforced(b) == ""

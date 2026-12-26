@@ -132,7 +132,7 @@ class ProgramGateway:
         if isinstance(spec, sw.Refusal):
             return JoinRefused((spec.reason,))
         digest = ko.digest(body)
-        why = sc._card_holds(card, spec.swarm, key, now)
+        why = sc.card_refused(card, spec.swarm, key, now)
         if why is not None:
             return JoinRefused((f"the card does not hold: {why}",))
         att = card["body"].get("attestation")

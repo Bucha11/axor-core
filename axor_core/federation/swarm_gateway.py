@@ -18,11 +18,19 @@ traffic between swarms enters and leaves.
   not offer, and a peer with no open channel. A peer is an export destination:
   a sensitive or tainted value does not leave (confidentiality floor, taint).
   What passes leaves as an envelope the gateway signs.
+- **A task passed on** (``because``: the task from a peer it is a part of)
+  carries where it has been and how often it may still be sent, signed: a
+  gateway it was already at refuses it, so a circle ends at the first one that
+  keeps to this, and so does one that may not send it on. It has no more time
+  than the task it is a part of, and is cancelled with it. Who strips or resets
+  a route can only be a peer on the way, about its own message.
 """
 from __future__ import annotations
 
+import hashlib
+import threading
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -48,6 +56,14 @@ from axor_core.taint.causal_root import CausalRoot
 
 PEER_PREFIX = "peer:"
 MAX_PEER_ATTEMPTS = 3     # L2r: attempts at one task on a peer with no result
+HOPS = 4                  # how many times one task is sent on its way down, at most
+LEASE_S = 900             # how long a task stands after its sender was last heard
+
+
+def key_id(public_hex: str) -> str:
+    """A gateway in a task's path: by its key. Two operators may both have a
+    swarm of one name, and a name is not told to those further down."""
+    return hashlib.sha256(bytes.fromhex(public_hex)).hexdigest()[:16]
 
 
 @dataclass(frozen=True)
@@ -59,6 +75,8 @@ class InboundTask:
     text: object
     verdict: ld.InboundVerdict     # verdict.root is what the lane registers
     origin: Assignment             # the peer's own assignment, which replies name
+    path: tuple[str, ...] = ()     # the gateways it went through (key ids)
+    hops: int = 1                  # as it came; 1: it is not sent on
 
 
 def _refused(reason: str) -> GateDecision:
@@ -85,6 +103,17 @@ class SwarmGateway:
         self._sent: dict[str, str] = {}      # our task id -> the peer it went to
         self._tries: dict[str, int] = {}     # our task id -> attempts sent (L2r)
         self.book.bind(self.trace, spec.swarm)
+        self._me = key_id(fo.public_of(private_hex))
+        self._chains: dict[str, Sequence[Mapping]] = {}
+        self._issued: dict[str, float] = {}
+        # a task from a peer -> until when it stands (none: no lease was given)
+        self._until: dict[tuple[str, Assignment], float] = {}
+        self._renewals: dict[tuple[str, Assignment], int] = {}
+        self._cancelled: set[tuple[str, Assignment]] = set()
+        self._because: dict[str, InboundTask] = {}    # our task id -> what it is a part of
+        self._cancels: dict[str, Callable[[], None]] = {}
+        self._count = 0
+        self._lock = threading.Lock()                 # over what a cancel and a send share
 
     @property
     def swarm(self) -> str:
@@ -108,6 +137,7 @@ class SwarmGateway:
         intra or an attested L2 org peer whatever level the spec declared."""
         grant = sc.channel(signed_card, peer, self._peers, now=now, transport=transport)
         self._standing.pop(peer, None)
+        self._chains.pop(peer, None)
         if peer in self._peers:
             key = self._peers[peer]["public_key"]
             if (self._org is not None and chain is not None and key
@@ -115,6 +145,7 @@ class SwarmGateway:
                 got = op.standing(self._org, chain, key, int(now))
                 if isinstance(got, str):
                     self._standing[peer] = got
+                    self._chains[peer] = chain
                     att = signed_card["body"].get("attestation")
                     att = att if isinstance(att, Mapping) else {}
                     grant = replace(grant, level=ld.L2, governance_attested=True,
@@ -125,6 +156,7 @@ class SwarmGateway:
             # a card that failed offers nothing: nothing can be sent on it
             body = {} if "card_failed_l0" in grant.evidence else signed_card["body"]
             self._expires[peer] = float(body.get("expires_at", 0))
+            self._issued[peer] = float(body.get("issued_at", 0))
             entries, classes = body.get("entry_points"), body.get("classes")
             self._offers[peer] = (
                 frozenset(entries) if isinstance(entries, Mapping) else frozenset(),
@@ -132,7 +164,46 @@ class SwarmGateway:
                 if isinstance(classes, list) else frozenset())
         return grant
 
+    def greet(self, shown: Any, *, now: float) -> str | None:
+        """A peer shows its card (``chain`` beside it) to be known here, not
+        only to us as we ask it. Why it opens nothing, or None: it did. Anyone
+        may send one, so nothing is lost by one that does not hold, is older
+        than the last, or says less of its organization than is known."""
+        try:
+            peer, chain = str(shown["body"]["peer_id"]), shown.get("chain")
+        except (TypeError, KeyError, AttributeError):
+            return "malformed card"
+        declared = self._peers.get(peer)
+        if declared is None or not declared["public_key"]:
+            return f"{peer!r} is no peer of this swarm with a key"
+        why = sc.card_refused(shown, peer, declared["public_key"], now)
+        if why is not None:
+            return why
+        issued = shown["body"]["issued_at"]
+        if self._open_at(peer, now) and (issued < self._issued.get(peer, 0) or (
+                peer in self._standing and not self._stands(peer, chain, now))):
+            return None                      # what is open stays as it is
+        self.open(peer, shown, now=now, chain=chain if isinstance(chain, list) else None)
+        return None
+
+    def _stands(self, peer: str, chain: Any, now: float) -> bool:
+        return self._org is not None and isinstance(chain, list) and isinstance(
+            op.standing(self._org, chain, self._peers[peer]["public_key"], int(now)), str)
+
+    def hold(self, org: op.OrgContext | None, *, now: float) -> None:
+        """What we hold of our org now (a new revocation list, a promotion): a
+        peer whose certificates no longer hold is closed until it opens anew."""
+        self._org = org
+        for peer, chain in list(self._chains.items()):
+            if not self._stands(peer, chain, now):
+                self.close(peer)
+            else:
+                self._standing[peer] = str(op.standing(
+                    org, chain, self._peers[peer]["public_key"], int(now)))
+
     def close(self, peer: str) -> None:
+        self._chains.pop(peer, None)
+        self._issued.pop(peer, None)
         self._channels.pop(peer, None)
         self._offers.pop(peer, None)
         self._expires.pop(peer, None)
@@ -167,6 +238,14 @@ class SwarmGateway:
             # a declared key is checked before anything is counted: a stranger
             # writing the peer's name gets nothing, not even a burned msg_id
             return _refused(f"message from {peer!r} is not signed by its declared key")
+        if env.path:
+            if declared["public_key"] and not fo.verify(
+                    declared["public_key"], env.route_payload(), env.route_signature.hex()):
+                return _refused(f"the route of a message from {peer!r} is not signed by its declared key")
+            if self._me in env.path:
+                return _refused("the task went through this swarm already: it would go in a circle")
+            if env.hops < 1:
+                return _refused("the task may be sent on no further")
         if (peer, env.msg_id) in self._seen:
             return _refused(f"message {env.msg_id!r} from {peer!r} was already taken")
         self._seen.add((peer, env.msg_id))
@@ -176,15 +255,103 @@ class SwarmGateway:
         assignment = Assignment(task_id=f"{peer}:{env.assignment.task_id}",
                                 attempt=self._attempts[key], epoch=self._epoch,
                                 parent_id=f"{PEER_PREFIX}{peer}")
-        return InboundTask(peer, lane, assignment, env.value, verdict, env.assignment)
+        if env.path and env.lease_s > 0 and declared["public_key"]:    # who has no key renews none
+            self._until[(peer, env.assignment)] = now + min(env.lease_s, LEASE_S)
+        # one from before routes: it was sent once, and goes no further
+        first = (key_id(declared["public_key"]),) if declared["public_key"] else ()
+        return InboundTask(peer, lane, assignment, env.value, verdict, env.assignment,
+                           path=env.path or first, hops=min(env.hops, HOPS) if env.path else 1)
+
+    # ── a task's time, and its end ───────────────────────────────────────────
+
+    def lease_until(self, task: InboundTask) -> float | None:
+        """Until when the peer stands behind its task; None: it gave no lease."""
+        return self._until.get((task.peer, task.origin))
+
+    def lapsed(self, task: InboundTask, *, now: float) -> bool:
+        """Its sender was not heard in time: nothing goes out for it until it is."""
+        until = self.lease_until(task)
+        return until is not None and now >= until
+
+    def stands_until(self, task: InboundTask, until: float) -> None:
+        """A task's lease as another process here keeps it (the gateway that is renewed)."""
+        self._until[(task.peer, task.origin)] = until
+
+    def renewed(self, task: InboundTask, env: MessageEnvelope, *, now: float) -> str | None:
+        """The sender's word that it still stands behind its task; or why not."""
+        key, v = (task.peer, task.origin), env.value
+        declared = self._peers.get(task.peer)
+        if key not in self._until or declared is None:
+            return "the task has no lease to renew"
+        if env.from_node != task.peer or env.to_node != self._spec.swarm or env.assignment != task.origin \
+                or not self._signed_by(env, declared["public_key"]):
+            return f"the renewal is not {task.peer!r}'s for this task"
+        n, lease_s = (v.get("n"), v.get("lease_s")) if isinstance(v, Mapping) and v.get("kind") == "renew" \
+            else (None, None)
+        if not all(isinstance(x, int) and not isinstance(x, bool) for x in (n, lease_s)):
+            return "malformed renewal"
+        if n <= self._renewals.get(key, 0):
+            return "the renewal was taken already"
+        self._renewals[key] = n
+        self._until[key] = now + min(max(lease_s, 0), LEASE_S)
+        return None
+
+    def renewal(self, task: Assignment, *, now: float) -> MessageEnvelope | GateDecision:
+        """Our word that we still stand behind a task we sent: never for longer
+        than who gave us the task it is a part of stands behind that."""
+        state = self.book.state(task.task_id)
+        if state is None or state.assignment != task or state.status in (FENCED, SETTLED):
+            return _refused(f"{task.task_id!r} is no task of ours that runs")
+        because = self._because.get(task.task_id)
+        left = self._left(because, now)
+        if because is not None and ((because.peer, because.origin) in self._cancelled or left <= 0):
+            return _refused(f"what {task.task_id!r} is a part of does not stand")
+        self._count = max(self._count + 1, int(now * 1000))      # past a restart too
+        return self._sign(MessageEnvelope(
+            msg_id=f"msg_{uuid.uuid4().hex[:12]}", from_node=self._spec.swarm,
+            to_node=self._sent[task.task_id], edge_kind=EDGE_PEER,
+            value={"kind": "renew", "n": self._count, "lease_s": left},
+            root=CausalRoot.constant(), assignment=task))
+
+    def _left(self, because: InboundTask | None, now: float) -> int:
+        until = self.lease_until(because) if because is not None else None
+        return LEASE_S if until is None else min(LEASE_S, int(until - now))
+
+    def on_cancel(self, task: Assignment, cancel: Callable[[], None]) -> bool:
+        """How to tell the peer that a task we sent is over, for when what it
+        is a part of is cancelled. False: that has happened already."""
+        with self._lock:
+            because = self._because.get(task.task_id)
+            if because is not None and (because.peer, because.origin) in self._cancelled:
+                return False
+            if because is not None:
+                self._cancels[task.task_id] = cancel
+            return True
+
+    def cancel(self, task: InboundTask) -> None:
+        """A peer's task is cancelled: so is all we sent on for it. Our side is
+        fenced before this returns; the peers are told beside it, and one that
+        does not hear it stops when its lease is over."""
+        with self._lock:
+            key = (task.peer, task.origin)
+            self._cancelled.add(key)
+            ours = [t for t, b in self._because.items() if (b.peer, b.origin) == key]
+            tell = [c for t in ours if (c := self._cancels.pop(t, None)) is not None
+                    and self.book.state(t).status not in (FENCED, SETTLED)]
+            for t in ours:
+                self.book.fence(t, "cancelled")
+        for c in tell:
+            threading.Thread(target=c, daemon=True).start()
 
     def outbound(self, from_lane: str, to: str, value: object, root: CausalRoot, *,
                  now: float,
                  sender_level: DegradationLevel = DegradationLevel.NORMAL,
                  message_class: str = "default",
-                 task_id: str | None = None) -> MessageEnvelope | GateDecision:
+                 task_id: str | None = None,
+                 because: InboundTask | None = None) -> MessageEnvelope | GateDecision:
         """An agent's ``send_message`` to ``peer:<swarm>/<lane>``: a new task,
-        or with ``task_id`` the next attempt at one we sent before (F4)."""
+        or with ``task_id`` the next attempt at one we sent before (F4).
+        ``because``: the task from a peer that this is a part of."""
         peer, _, lane = to.removeprefix(PEER_PREFIX).partition("/")
         declared = self._peers.get(peer)
         if not to.startswith(PEER_PREFIX) or declared is None:
@@ -205,7 +372,10 @@ class SwarmGateway:
             return _refused("a sensitive value does not leave for a peer (confidentiality floor)")
         if root.is_tainted and self._standing.get(peer) != op.INTRA:
             # within one operator's federation labels are data: taint rides along
-            return _refused("a tainted value does not leave for a peer")
+            return _refused(
+                f"a tainted value does not leave for a peer: {peer!r} is not known to be of this swarm's "
+                "operator, and what came from outside, another operator's task included, goes on only within "
+                "one operator's swarms, or between two an org_admin joined with an intra_promotion")
         if task_id is not None:
             if self._sent.get(task_id) != peer:
                 return _refused(f"{task_id!r} is no task we sent to {peer!r}")
@@ -217,12 +387,29 @@ class SwarmGateway:
             why = self.book.refusal(task_id)
             if why is not None:
                 return _refused(why)
+        because = because or self._because.get(task_id or "")
+        path, hops = (self._me,), HOPS
+        if because is not None:
+            if (because.peer, because.origin) in self._cancelled:
+                return _refused("the task it is a part of was cancelled")
+            if self.lapsed(because, now=now):
+                return _refused(f"{because.peer!r}, who gave the task it is a part of, was not heard "
+                                "in time: nothing goes out for it")
+            path, hops = (*because.path, self._me), because.hops - 1
+            if hops < 1:
+                return _refused("the task may be sent on no further")
+            if declared["public_key"] and key_id(declared["public_key"]) in path:
+                return _refused(f"{peer!r} had this task already: it would go in a circle")
         task_id = task_id or f"t_{uuid.uuid4().hex}"
         env = MessageEnvelope(
             msg_id=f"msg_{uuid.uuid4().hex[:12]}", from_node=self._spec.swarm,
             to_node=f"{peer}/{lane}", edge_kind=EDGE_PEER, value=value, root=root,
-            assignment=self.book.begin(task_id), message_class=message_class)
+            assignment=self.book.begin(task_id), message_class=message_class,
+            path=path, hops=hops, lease_s=max(1, self._left(because, now)))
         self._sent[task_id] = peer
+        if because is not None:
+            with self._lock:
+                self._because[task_id] = because
         self._tries[task_id] = self._tries.get(task_id, 0) + 1
         return self._sign(env)
 
@@ -291,7 +478,8 @@ class SwarmGateway:
 
     def _sign(self, env: MessageEnvelope) -> MessageEnvelope:
         return replace(env, signature=self._signer.sign(env.signed_payload()),
-                       algorithm=self._signer.algorithm)
+                       algorithm=self._signer.algorithm,
+                       route_signature=self._signer.sign(env.route_payload()) if env.path else b"")
 
     def _receive(self, peer: str, env: MessageEnvelope, now: float) -> ld.InboundVerdict:
         """The value's root here: carried as is from an intra peer whose

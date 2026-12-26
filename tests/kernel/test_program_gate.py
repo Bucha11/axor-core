@@ -48,6 +48,44 @@ def test_pg5_3_a_declared_interface_needs_both_owners() -> None:
         ["server/api.py is api's: it needs a review from api"]
 
 
+def _of_ada_alone(**over: object) -> pg.Program:
+    b = body()
+    for w in b["workstreams"].values():
+        w["members"] = ["ada"]
+        w.pop("fallback_member", None)
+    b["members"] = {"ada": {**b["members"]["ada"], "workstreams": sorted(b["workstreams"])}}
+    b["workstreams"].update(over)
+    p = pg.parse_program(b)
+    assert isinstance(p, pg.Program), p
+    return p
+
+
+def test_in_a_program_of_one_member_no_review_opens_a_piece_to_another() -> None:
+    p = _of_ada_alone()
+    every = list(p.workstreams)             # the one reviewer is of the member that holds them all
+    got = gate.ownership(p, "ui", ["web/app.tsx", "server/db.py"], reviewed_by=every)
+    assert got == ["server/db.py is api's: no other piece may change it"]
+    assert gate.ownership(p, "ui", ["web/app.tsx"], reviewed_by=every) == []
+    # its own interface: nobody else is there to ask
+    assert gate.ownership(p, "api", ["server/api.py"]) == []
+
+
+def test_a_review_counts_for_the_piece_another_member_may_hold() -> None:
+    b = body()
+    b["workstreams"]["db"] = {**b["workstreams"]["api"], "paths": ["db/**"], "interfaces": [],
+                              "members": ["ada"], "gates": b["workstreams"]["api"]["gates"]}
+    b["workstreams"]["db"].pop("fallback_member", None)
+    b["workstreams"]["api"].update(members=["ada"])
+    b["workstreams"]["api"].pop("fallback_member", None)
+    b["members"]["ada"]["workstreams"] = ["api", "db"]
+    p = pg.parse_program(b)
+    assert isinstance(p, pg.Program), p
+    # ada wrote it and ada's other agent read it: that is no owner of db saying yes
+    assert gate.ownership(p, "api", ["db/a.sql"], reviewed_by=["db"]) == \
+        ["db/a.sql is db's: no other piece may change it"]
+    assert gate.ownership(p, "ui", ["db/a.sql"], reviewed_by=["db"]) == []
+
+
 def test_pg2_work_from_a_spec_not_admitted_is_refused() -> None:
     assert gate.spec_admitted("sha256:a", ["sha256:a"]) is None
     assert "not admitted" in gate.spec_admitted("sha256:a", ["sha256:a", "sha256:b"])

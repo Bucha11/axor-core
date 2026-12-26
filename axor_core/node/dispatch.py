@@ -257,10 +257,12 @@ class SpawnDispatch:
                 reason=f"child nodes not allowed by policy '{policy.name}' (child_mode={policy.child_mode})",
             )
 
-        if self._depth >= policy.max_child_depth:
+        # what is LEFT below this node: the composer takes one off per level, so
+        # the node's own absolute depth is not counted against it again
+        if policy.max_child_depth <= 0:
             return PolicyDecision(
                 kind=PolicyDecisionKind.DENY,
-                reason=f"max child depth reached: current={self._depth}, max={policy.max_child_depth}",
+                reason=f"max child depth reached: no level left below depth {self._depth}",
             )
 
         # Total-spawn cap (DoS guard against wide fan-out). Opt-in; None = unlimited.
