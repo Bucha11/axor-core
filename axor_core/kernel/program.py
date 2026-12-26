@@ -49,7 +49,7 @@ _CEILING_EXTRA = frozenset({"egress", "protected_paths", "sandbox", "cross_membe
                             "cross_family_review"})
 _STREAM_KEYS = frozenset({"paths", "interfaces", "gates", "members", "fallback_member"})
 _MEMBER_KEYS = frozenset({"operator", "mode", "workstreams", "caps", "gate", "lease_hours"})
-_CAP_KEYS = frozenset({"max_replicas_total", "max_sessions", "usd_per_hour"})
+_CAP_KEYS = frozenset({"max_replicas_total", "max_sessions", "usd_per_hour", "tokens_per_hour"})
 _HOST = sw._HOST
 MAX_ITEMS = 256
 MAX_FEATURE = 24_000                    # a whole GitHub issue, and what was said of it since
@@ -286,6 +286,20 @@ def program_from(statement: Mapping, authority: object) -> Program | Refusal:
     return got
 
 
+def not_enforced(body: object) -> str:
+    """The limits in a program about to be signed that nothing would enforce,
+    and what to set instead; "" when there are none (:func:`swarm.not_enforced`)."""
+    if not isinstance(body, Mapping):
+        return ""
+    members = body.get("members")
+    out = [f"the ceiling: {why}"] if (why := sw.not_enforced(body.get("ceiling"))) else []
+    for name, m in sorted(members.items()) if isinstance(members, Mapping) else ():
+        caps = m.get("caps") if isinstance(m, Mapping) else None
+        if why := sw.not_enforced(caps):
+            out.append(f"member {name}: {why}")
+    return "; ".join(out)
+
+
 # ── PG2: membership ──────────────────────────────────────────────────────────
 
 def member_ceiling(program: Program, member: Member) -> sw.Ceiling:
@@ -295,11 +309,12 @@ def member_ceiling(program: Program, member: Member) -> sw.Ceiling:
     narrows, and widens nothing until the member signs a spec that uses it."""
     c = program.ceiling.swarm
     total = member.caps.get("max_replicas_total")
-    rate = member.caps.get("usd_per_hour")
+    rate, tokens = member.caps.get("usd_per_hour"), member.caps.get("tokens_per_hour")
     return dataclasses.replace(
         c,
         max_replicas_total=_lower(c.max_replicas_total, None if total is None else int(total)),
-        usd_per_hour=_lower(c.usd_per_hour, rate))
+        usd_per_hour=_lower(c.usd_per_hour, rate),
+        tokens_per_hour=_lower(c.tokens_per_hour, None if tokens is None else int(tokens)))
 
 
 def _lower(a, b):
@@ -338,6 +353,10 @@ def fits(spec: sw.SwarmSpec, program: Program, member: Member) -> list[str]:
         out.append(f"usd_per_hour {spec.usd_per_hour:g}, over {caps.usd_per_hour:g}")
     if caps.usd_total is not None and spec.usd_total > caps.usd_total:
         out.append(f"usd_total {spec.usd_total:g}, over {caps.usd_total:g}")
+    for key in ("tokens_per_hour", "tokens_total"):
+        most, has = getattr(caps, key), getattr(spec, key)
+        if most is not None and not 0 < has <= most:
+            out.append(f"{key} {has or 'has no limit'}, over {most}")
     if member.mode != "a":
         out.append("a member swarm joins in mode a; mode b is a contribution grant")
     return out

@@ -6,16 +6,20 @@
   whether on a person's own subscription seat or through the API;
 - the versioned agent template;
 - the placement pools;
-- the budgets (total, per hour);
+- the budgets, in tokens (total, per hour);
 - the flow limits (open PRs per lane and per agent);
-- the agent lifetime, the route mode and the probe sampling rate.
+- the agent lifetime.
+
+A limit nothing enforces is not signed (:func:`not_enforced`): it would say
+that agents are held where they are not. A document signed before that is
+still read, without those limits.
 
 A new spec version is configuration, so it may widen.
 
 **M5, the commands.** A command narrows the spec in force, and nothing else does.
 The commands are O3's closed set (``org.NARROWING_ACTIONS``).
-- ``replicas``, ``open_prs``, ``open_prs_per_agent`` and ``usd_per_hour`` only
-  decrease.
+- ``replicas``, ``open_prs``, ``open_prs_per_agent`` and ``tokens_per_hour``
+  only decrease.
 - Resume and lift are not commands here, because they widen.
 - A command is bound to the spec version it was signed against. A newer version
   starts from its own word: it was signed by an operator, who is above any
@@ -44,14 +48,15 @@ from dataclasses import dataclass, field
 
 from axor_core.kernel.org import NARROWING_ACTIONS, Refusal
 
-ROUTE_MODES = frozenset({"merge_gate", "train"})
 # what a selector may name: the labels written at spawn (M4)
 SELECTOR_KEYS = frozenset({"lane", "cohort", "template", "host", "slot", "variant",
                            "runtime", "provider", "model"})
 _NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
-_SPEC_KEYS = frozenset({"swarm", "lanes", "template", "pools", "budgets", "flow",
-                        "lifetime", "route_mode", "probe_rate", "variants", "peers",
-                        "egress"})
+_SPEC_KEYS = frozenset({"swarm", "lanes", "template", "pools", "budgets",
+                        "lifetime", "variants", "peers", "egress"})
+_TOKENS = ("tokens_total", "tokens_per_hour")
+_DOLLARS = ("usd_total", "usd_per_hour")
+MAX_TOKENS = 10**12
 _LANE_KEYS = frozenset({"replicas", "focus", "open_prs", "open_prs_per_agent"})
 MAX_LANES = 256
 MAX_REPLICAS = 10_000
@@ -72,8 +77,8 @@ class Lane:
     name: str
     replicas: Mapping[str, int]          # variant -> slots
     focus: str = ""
-    open_prs: int = 0                    # 0: none open at once
-    open_prs_per_agent: int = 1
+    open_prs: int | None = None          # open at once; 0: none, None: no limit
+    open_prs_per_agent: int | None = None
 
 
 @dataclass(frozen=True)
@@ -83,11 +88,11 @@ class SwarmSpec:
     lanes: Mapping[str, Lane]
     template: Mapping[str, str]          # {"id", "version"}
     pools: tuple[str, ...]
-    usd_total: float
+    usd_total: float                     # dollars: read from older specs, enforced by nothing
     usd_per_hour: float
     lifetime: Mapping[str, int]          # turns, hours, tokens
-    route_mode: str = "merge_gate"
-    probe_rate: float = 0.0
+    tokens_total: int = 0                # of the whole swarm, since it began; 0: no limit
+    tokens_per_hour: int = 0
     # variant -> {runtime, provider, model, account_class}; empty: variants
     # are names only and the host decides what runs
     variants: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
@@ -101,8 +106,8 @@ class SwarmSpec:
 class LaneState:
     """A lane as the commands since its spec version left it."""
     replicas: dict[str, int]
-    open_prs: int
-    open_prs_per_agent: int
+    open_prs: int | None
+    open_prs_per_agent: int | None
     held: set[str] = field(default_factory=set)   # lane-wide pause, drain, stop, quarantine
 
 
@@ -113,6 +118,7 @@ class Effective:
     spec: SwarmSpec
     lanes: dict[str, LaneState]
     usd_per_hour: float
+    tokens_per_hour: int = 0                           # 0: no limit
     merge_halted: bool = False
     # narrowing by finer selectors (a cohort, a host, a slot): each agent
     # matches them against its own spawn labels
@@ -213,19 +219,43 @@ def _egress(raw: object) -> tuple[str, ...]:
     return tuple(sorted(set(raw)))
 
 
+def not_enforced(body: object) -> str:
+    """The limits in what is about to be signed (a spec, an org ceiling, a
+    command's params) that nothing would enforce, and what to set instead;
+    "" when there are none. Asked before a signature, never of a signed one."""
+    if not isinstance(body, Mapping):
+        return ""
+    budgets = body.get("budgets")
+    asked = {**body, **(budgets if isinstance(budgets, Mapping) else {})}
+    out = []
+    dollars = [k for k in _DOLLARS if k in asked]
+    if dollars:
+        out.append(f"{', '.join(dollars)}: agents run on a subscription, where a run has no price; "
+                   f"limit tokens instead ({', '.join(_TOKENS)})")
+    out += [f"{k}: nothing acts on it; leave it out" for k in ("flow", "probe_rate", "route_mode")
+            if k in body]
+    return "; ".join(out)
+
+
 def parse_signed_spec(body: Mapping, seq: int | None = None) -> SwarmSpec | Refusal:
     """A signed spec document's body: the document's own keys (kind, org,
-    doc_id, ...) beside the spec's are set aside; ``seq`` is the body's."""
+    doc_id, ...) beside the spec's are set aside, and those of an older spec
+    that nothing acts on; ``seq`` is the body's."""
     try:
         seq = int(body["seq"]) if seq is None else seq
     except (KeyError, TypeError, ValueError):
         return Refusal("a signed spec names its seq")
-    return parse_spec({k: v for k, v in body.items() if k in _SPEC_KEYS}, seq)
+    return _parse({k: v for k, v in body.items() if k in _SPEC_KEYS}, seq)
 
 
 def parse_spec(body: Mapping, seq: int) -> SwarmSpec | Refusal:
-    """A signed spec's body as a :class:`SwarmSpec`. Unknown keys, ill-typed
-    values or names are refused, never guessed."""
+    """A spec to be signed as a :class:`SwarmSpec`. Unknown keys, ill-typed
+    values or names, and limits nothing enforces are refused, never guessed."""
+    why = not_enforced(body)
+    return Refusal(f"not a swarm spec: {why}") if why else _parse(body, seq)
+
+
+def _parse(body: Mapping, seq: int) -> SwarmSpec | Refusal:
     try:
         if not isinstance(body, Mapping):
             raise TypeError("a spec is a map")
@@ -260,9 +290,8 @@ def parse_spec(body: Mapping, seq: int) -> SwarmSpec | Refusal:
                 raise ValueError(f"lane {name}: focus is text, at most {FOCUS_MAX} characters")
             lanes[str(name)] = Lane(
                 name=str(name), replicas=reps, focus=focus,
-                open_prs=_int(raw.get("open_prs", 0), f"lane {name} open_prs", MAX_REPLICAS),
-                open_prs_per_agent=_int(raw.get("open_prs_per_agent", 1),
-                                        f"lane {name} open_prs_per_agent", 100))
+                **{k: _int(raw[k], f"lane {name} {k}", most) for k, most in
+                   (("open_prs", MAX_REPLICAS), ("open_prs_per_agent", 100)) if k in raw})
         variants = _variants(body.get("variants"))
         if variants:
             for lane in lanes.values():
@@ -278,17 +307,11 @@ def parse_spec(body: Mapping, seq: int) -> SwarmSpec | Refusal:
                 not all(isinstance(p, str) and _NAME.match(p) for p in pools):
             raise ValueError("pools is a list of pool names")
         budgets = body.get("budgets") or {}
-        if not isinstance(budgets, Mapping) or set(budgets) - {"usd_total", "usd_per_hour"}:
-            raise ValueError("budgets is {usd_total, usd_per_hour}")
+        if not isinstance(budgets, Mapping) or set(budgets) - {*_TOKENS, *_DOLLARS}:
+            raise ValueError(f"budgets is {{{', '.join(_TOKENS)}}}")
         lifetime = body.get("lifetime") or {}
         if not isinstance(lifetime, Mapping) or set(lifetime) - {"turns", "hours", "tokens"}:
             raise ValueError("lifetime is {turns, hours, tokens}")
-        route_mode = str(body.get("route_mode", "merge_gate"))
-        if route_mode not in ROUTE_MODES:
-            raise ValueError(f"route_mode is one of {sorted(ROUTE_MODES)}")
-        probe_rate = _num(body.get("probe_rate", 0.0), "probe_rate")
-        if probe_rate > 1:
-            raise ValueError("probe_rate is a share, 0 to 1")
         return SwarmSpec(
             swarm=swarm, seq=int(seq), lanes=lanes,
             template={"id": str(template["id"]), "version": str(template["version"])},
@@ -296,7 +319,7 @@ def parse_spec(body: Mapping, seq: int) -> SwarmSpec | Refusal:
             usd_total=_num(budgets.get("usd_total", 0), "usd_total"),
             usd_per_hour=_num(budgets.get("usd_per_hour", 0), "usd_per_hour"),
             lifetime={k: _int(v, f"lifetime {k}", 10**9) for k, v in lifetime.items()},
-            route_mode=route_mode, probe_rate=probe_rate, variants=variants,
+            **{k: _int(budgets.get(k, 0), k, MAX_TOKENS) for k in _TOKENS}, variants=variants,
             peers=_peers(body.get("peers"), lanes), egress=_egress(body.get("egress", [])))
     except (ValueError, TypeError) as exc:
         return Refusal(f"not a swarm spec: {exc}")
@@ -304,14 +327,16 @@ def parse_spec(body: Mapping, seq: int) -> SwarmSpec | Refusal:
 
 def effective(spec: SwarmSpec) -> Effective:
     """A spec version as it stands before any command."""
-    return Effective(spec=spec, usd_per_hour=spec.usd_per_hour, lanes={
+    return Effective(spec=spec, usd_per_hour=spec.usd_per_hour,
+                     tokens_per_hour=spec.tokens_per_hour, lanes={
         name: LaneState(replicas=dict(lane.replicas), open_prs=lane.open_prs,
                         open_prs_per_agent=lane.open_prs_per_agent)
         for name, lane in spec.lanes.items()})
 
 
 _CEILING_KEYS = frozenset({"max_replicas_per_lane", "max_replicas_total", "usd_per_hour",
-                           "usd_total", "runtimes", "providers", "account_classes"})
+                           "usd_total", "tokens_per_hour", "tokens_total",
+                           "runtimes", "providers", "account_classes"})
 
 
 @dataclass(frozen=True)
@@ -321,6 +346,8 @@ class Ceiling:
     max_replicas_total: int | None = None
     usd_per_hour: float | None = None
     usd_total: float | None = None
+    tokens_per_hour: int | None = None
+    tokens_total: int | None = None
     runtimes: frozenset[str] | None = None
     providers: frozenset[str] | None = None
     account_classes: frozenset[str] | None = None
@@ -341,6 +368,11 @@ def parse_ceiling(body: Mapping) -> Ceiling | Refusal:
         for key in ("usd_per_hour", "usd_total"):
             if key in body:
                 out[key] = _num(body[key], key)
+        for key in _TOKENS:
+            if key in body:
+                out[key] = _int(body[key], key, MAX_TOKENS)
+                if not out[key]:
+                    raise ValueError(f"{key} is 1 or more: 0 would say no limit")
         for key in ("runtimes", "providers", "account_classes"):
             if key in body:
                 names = body[key]
@@ -394,6 +426,14 @@ def cap(eff: Effective, ceiling: Ceiling | None) -> Effective:
     if ceiling.usd_total is not None and out.spec.usd_total > ceiling.usd_total:
         out.capped.append(f"usd_total {out.spec.usd_total:g} → {ceiling.usd_total:g}")
         out.spec = dataclasses.replace(out.spec, usd_total=ceiling.usd_total)
+    for key, held in (("tokens_per_hour", out.tokens_per_hour), ("tokens_total", out.spec.tokens_total)):
+        most = getattr(ceiling, key)
+        if most is not None and not 0 < held <= most:        # 0: the spec set no limit
+            out.capped.append(f"{key} {held or 'no limit'} → {most}")
+            if key == "tokens_per_hour":
+                out.tokens_per_hour = most
+            else:
+                out.spec = dataclasses.replace(out.spec, tokens_total=most)
     return out
 
 
@@ -464,17 +504,20 @@ def apply_command(eff: Effective, command: Mapping) -> Effective | Refusal:
                         raise ValueError(f"replicas only decrease ({variant}: {now} → {new})")
                     state.replicas[variant] = new
         elif action == "throttle":
-            if set(params) - {"open_prs", "open_prs_per_agent", "usd_per_hour"} or not params:
-                raise ValueError("throttle lowers open_prs, open_prs_per_agent or usd_per_hour")
+            if set(params) - {"open_prs", "open_prs_per_agent", "tokens_per_hour",
+                              "usd_per_hour"} or not params:
+                raise ValueError("throttle lowers open_prs, open_prs_per_agent or tokens_per_hour")
             if not lane_wide:
                 raise ValueError("throttle selects lanes")
-            if "usd_per_hour" in params and sel:
-                raise ValueError("usd_per_hour is the swarm's: throttle it with no selector")
+            for key in ("tokens_per_hour", "usd_per_hour"):
+                if key in params and sel:
+                    raise ValueError(f"{key} is the swarm's: throttle it with no selector")
             for key in ("open_prs", "open_prs_per_agent"):
                 if key in params:
                     for state in lanes:
                         new = _int(params[key], key, MAX_REPLICAS)
-                        if new > getattr(state, key):
+                        now = getattr(state, key)
+                        if now is not None and new > now:
                             raise ValueError(f"{key} only decreases")
                         setattr(state, key, new)
             if "usd_per_hour" in params:
@@ -482,6 +525,13 @@ def apply_command(eff: Effective, command: Mapping) -> Effective | Refusal:
                 if new > out.usd_per_hour:
                     raise ValueError("usd_per_hour only decreases")
                 out.usd_per_hour = new
+            if "tokens_per_hour" in params:
+                new = _int(params["tokens_per_hour"], "tokens_per_hour", MAX_TOKENS)
+                if not new:
+                    raise ValueError("tokens_per_hour is 1 or more: pause the swarm to start nothing")
+                if out.tokens_per_hour and new > out.tokens_per_hour:
+                    raise ValueError("tokens_per_hour only decreases")
+                out.tokens_per_hour = new
         elif action == "halt_merge_train":
             out.merge_halted = True
         elif action == "recycle":
