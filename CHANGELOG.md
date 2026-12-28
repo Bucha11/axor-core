@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.13.16 — 2026-12-28
+
+### Added
+
+- **A swarm's spec says whom the agent that leads it may start** (`kernel/composition.py`): lanes with a versioned template, a share of the agents (`share`, `min`, `pool`), a share of the tokens, the files and the computers of their agents, and which lanes may start others and how deep; `assign` rules that beat the lead's choice; `agents`, `spawns_total` and a required `run_tokens` for the whole. A lane that would come to no agent is an error, not a lane that silently does nothing.
+- **`admit_spawn` is the one place where another agent is admitted.** It takes the lane, the files and who asks, and nothing else: the model and the computer come from the lane. It gives back the template, the computer and the tokens set aside, or the first reason against. `replay` makes every decision of a trace again.
+- `scale_down` and `throttle` lower a lane's share, floor, tokens, files and computers, and the swarm's agents, starts and tokens; pause, drain, stop and quarantine hold one lane. Raising anything takes a new signed version. The org ceiling is over the agents a lead starts, not only over slots.
+- `kernel/paths.py`: whether two path patterns could name the same file, and whether one stays within others.
+
+### Removed
+
+- A spec with the template `lead` and slots as lanes can no longer be signed.
+
 ## 0.13.15 — 2026-12-27
 
 ### Added
