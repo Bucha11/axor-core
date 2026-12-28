@@ -244,6 +244,7 @@ class Live:
     paths: tuple[str, ...]
     tokens: int                                         # set aside for it, or what it took when that is more
     aside: Mapping[str, tuple[int, int]] = field(default_factory=dict)   # of one that leads elsewhere: lane -> (agents, tokens) it may start there
+    waits: bool = False                                 # its agent has ended and its work waits for others': its files are taken, its place is not
 
 
 @dataclass(frozen=True)
@@ -292,13 +293,14 @@ REASONS = ("no_lane", "parent", "spawn_into", "depth", "lane_held", "assign_rule
            "parent_paths", "paths_taken", "lane_tokens", "run_tokens", "no_host")
 
 
-def _in_lane(state: CompositionState, lane: str) -> int:
-    return sum((x.lane == lane) + x.aside.get(lane, (0, 0))[0] for x in state.live)
+def in_lane(state: CompositionState, lane: str) -> int:
+    """Agents at work in a lane, those set aside for who leads elsewhere too."""
+    return sum((x.lane == lane and not x.waits) + x.aside.get(lane, (0, 0))[0] for x in state.live)
 
 
-def _at_work(state: CompositionState) -> int:
+def at_work(state: CompositionState) -> int:
     """All agents at once, the lead of the whole among them."""
-    return 1 + sum(1 + sum(n for n, _ in x.aside.values()) for x in state.live)
+    return 1 + sum((not x.waits) + sum(n for n, _ in x.aside.values()) for x in state.live)
 
 
 def tokens_taken(state: CompositionState, lane: str) -> int:
@@ -314,11 +316,11 @@ def room(state: CompositionState, c: Composition, lane: str) -> int:
     """Agents that may still start in a lane, by its ceiling and that of all.
     A lane of a pool may take the places the others of it leave."""
     caps, rule = lane_caps(c), c.lanes[lane]
-    free = caps[lane] - _in_lane(state, lane)
+    free = caps[lane] - in_lane(state, lane)
     if rule.pool and rule.most is None:
         pool = [n for n, r in c.lanes.items() if r.pool == rule.pool]
-        free = sum(caps[n] for n in pool) - sum(_in_lane(state, n) for n in pool)
-    return max(0, min(free, c.agents - _at_work(state)))
+        free = sum(caps[n] for n in pool) - sum(in_lane(state, n) for n in pool)
+    return max(0, min(free, c.agents - at_work(state)))
 
 
 def _slice(state: CompositionState, c: Composition, lane: str, among: int = 0) -> int | Refused:
@@ -337,7 +339,7 @@ def more_tokens(state: CompositionState, c: Composition, agent: str) -> int | Re
     """What an agent that took all that was set aside for it gets on top, so
     that it is not ended while its lane has some left."""
     lane = next(x.lane for x in state.live if x.id == agent)
-    return _slice(state, c, lane, _in_lane(state, lane))
+    return _slice(state, c, lane, in_lane(state, lane))
 
 
 def _above(state: CompositionState, parent: str) -> list[Live] | None:
@@ -384,13 +386,15 @@ def _assigned(c: Composition, lane: str, paths: Sequence[str]) -> Refused | None
 
 
 def _placed(state: CompositionState, c: Composition, lane: str) -> str:
-    """The first of the lane's computers that has room and runs its template."""
+    """The first of the lane's computers that has room and runs its template.
+    A lane that may run on the lead's computer alone is not held back by what
+    fits there: whoever signed the lane said how many."""
     rule = c.lanes[lane]
     runtime = c.templates[rule.template].get("runtime", "")
     for name in rule.hosts:
         host = state.hosts.get(name)
         need = 2 if rule.spawn_into and name != SELF else 1         # who leads elsewhere has somebody there to lead
-        if host is not None and host.free >= need and (not host.runs or runtime in host.runs):
+        if host is not None and (host.free >= need or rule.hosts == (SELF,)) and (not host.runs or runtime in host.runs):
             return name
     return ""
 
@@ -425,10 +429,10 @@ def admit_spawn(state: CompositionState, req: SpawnRequest, c: Composition) -> A
     if (no := _parentage(state, c, req, above)) or (no := _assigned(c, req.lane, req.paths)):
         return no
     caps = lane_caps(c)
-    if _at_work(state) >= c.agents:
+    if at_work(state) >= c.agents:
         return Refused("agents", f"all {c.agents} agents are at work: collect what is done first")
     if room(state, c, req.lane) < 1:
-        return Refused("lane_cap", f"lane {req.lane} is full: {_in_lane(state, req.lane)} at work, {caps[req.lane]} at most")
+        return Refused("lane_cap", f"lane {req.lane} is full: {in_lane(state, req.lane)} at work, {caps[req.lane]} at most")
     if state.spawns >= c.spawns_total:
         return Refused("spawns_total", f"all {c.spawns_total} starts of this run are used up")
     if no := _files(state, c, req, above or []):
@@ -564,7 +568,7 @@ def decided(state: CompositionState, req: SpawnRequest, c: Composition, got: Adm
     needs: what was asked, and on what state under what composition."""
     known = req.lane in c.lanes
     seen = {"request": {**dataclasses.asdict(req), "paths": list(req.paths)}, "state": state_json(state), "composition": body_of(c), "most": _most(c)}
-    counts = {"cap": lane_caps(c)[req.lane], "live": _in_lane(state, req.lane)} if known else {}
+    counts = {"cap": lane_caps(c)[req.lane], "live": in_lane(state, req.lane)} if known else {}
     if isinstance(got, Admit):
         out = [{"kind": SPAWN_ADMITTED, "lane": req.lane, **counts, "paths": list(req.paths), "host": got.host, "template": got.template,
                 "slice": got.tokens, "aside": {k: list(v) for k, v in got.aside.items()}, **seen}]

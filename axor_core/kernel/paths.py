@@ -9,24 +9,7 @@ machine and in a replay.
 """
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
-from itertools import combinations
-
-
-def clash(pieces: Mapping[str, list[str]], files: Iterable[str] = ()) -> str:
-    """Two pieces and a file, or two patterns, they have in common; "" when they share none."""
-    from axor_core.kernel.program_gate import matches
-
-    for f in files:
-        both = [w for w, paths in pieces.items() if matches(f, paths)]
-        if len(both) > 1:
-            return f"{both[0]} and {both[1]} both change {f}"
-    for (a, these), (b, those) in combinations(pieces.items(), 2):
-        for p in these:
-            for q in those:
-                if meet(p, q):
-                    return f"{a} and {b} could both change what {p} and {q} name" if p != q else f"{a} and {b} both change {p}"
-    return ""
+from collections.abc import Iterable
 
 
 def _parts(pattern: str) -> list[str]:

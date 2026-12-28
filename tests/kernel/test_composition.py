@@ -203,12 +203,25 @@ def test_levels_end_where_the_lane_says() -> None:
 
 
 def test_code_picks_the_computer_among_the_lane_s_own() -> None:
-    c = _spec()
+    c = _spec(_with("builder-claude", hosts=["self", "bob-laptop"]))
     hosts = {"self": co.Host(0), "bob-laptop": co.Host(3, ("codex",)), "eve-laptop": co.Host(9)}
     assert co.admit_spawn(_state(hosts=hosts), _ask("builder-codex", "api/a.py"), c).host == "bob-laptop"
     assert _reason(co.admit_spawn(_state(hosts=hosts), _ask("builder-claude"), c)) == "no_host"       # eve's is in no lane
     only_claude = {**hosts, "bob-laptop": co.Host(3, ("claude-code",))}
     assert _reason(co.admit_spawn(_state(hosts=only_claude), _ask("builder-codex", "api/a.py"), c)) == "no_host"
+
+
+def test_a_lane_with_one_computer_is_not_held_back_by_its_size() -> None:
+    small = {"self": co.Host(0), "bob-laptop": co.Host(0)}
+    assert co.admit_spawn(_state(hosts=small), _ask("builder-claude"), _spec()).host == "self"
+    assert _reason(co.admit_spawn(_state(hosts=small), _ask("builder-codex", "api/a.py"), _spec())) == "no_host"
+
+
+def test_work_that_waits_for_others_keeps_its_files_and_not_its_place() -> None:
+    c, six = _spec(), _live(6, "builder-codex")
+    waits = dataclasses.replace(six[0], waits=True)
+    assert isinstance(co.admit_spawn(_state(waits, *six[1:]), _ask("builder-codex", "api/new.py"), c), co.Admit)
+    assert _reason(co.admit_spawn(_state(waits), _ask("builder-codex", "api/builder-codex0/x"), c)) == "paths_taken"
 
 
 def test_who_leads_on_another_computer_takes_its_places_along() -> None:
