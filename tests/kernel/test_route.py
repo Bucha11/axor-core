@@ -254,3 +254,31 @@ def test_bind_puts_bound_values_in_and_refuses_an_unbound_one():
     got = kr.bind(p, {"repro.test": "tests/test_a.py::test_x"})
     assert dict(got.args) == {"command": "pytest tests/test_a.py::test_x", "weakening_ok": True}
     assert isinstance(kr.bind(p, {}), ko.Refusal)
+
+
+def test_a_checkpoint_says_its_goal_and_how_its_questions_are_answered_and_old_routes_keep_their_hash() -> None:
+    old = bugfix()
+    assert "goal" not in old.body()["gates"][0] and set(old.body()["gates"][0]["context"][0]) == {"q", "a"}
+    # as a route signed before goals and schemas were written: the same bytes, the same hash
+    assert kr.route_hash(Route.from_body(old.body())) == kr.route_hash(old)
+    new = Route("fix-42", 2, (
+        Gate("rule", (Predicate("tests_pass"),), goal="an order from 100 costs 10% less", context=(
+            Ask("Does an order of exactly 100 get it?", "no", "yesno", sure=True),
+            Ask("Which rounding?", "down", "enum", ("down", "up", "half"))), max_attempts=3),
+        Gate("approved", (Predicate("approved_by", {"operator": "ada"}),), after=("rule",)),
+    ))
+    body = new.body()
+    assert body["gates"][0]["goal"] == "an order from 100 costs 10% less"
+    assert body["gates"][0]["context"] == [{"q": "Does an order of exactly 100 get it?", "a": "no", "schema": "yesno", "sure": True},
+                                           {"q": "Which rounding?", "a": "down", "schema": "enum", "choices": ["down", "up", "half"]}]
+    assert Route.from_body(body).body() == body and kr.route_hash(Route.from_body(body)) == kr.route_hash(new)
+    for bad, why in (({"schema": "text"}, "never free text"), ({"schema": "enum"}, "names its choices"),
+                     ({"schema": "yesno", "choices": ["a"]}, "names its choices"),
+                     ({"schema": "enum", "choices": ["up", "up"]}, "each once"),
+                     ({"schema": "enum", "choices": ["up"]}, "one of its choices")):
+        with pytest.raises(ValueError, match=why):
+            Ask("q?", "down", bad.get("schema", ""), tuple(bad.get("choices", ())))
+    with pytest.raises(ValueError, match="one line"):
+        Gate("g", (Predicate("tests_pass"),), goal="two\nlines")
+    with pytest.raises(ValueError, match="unknown field"):
+        Route.from_body({**body, "gates": [{**body["gates"][0], "sure": True}, body["gates"][1]]})
