@@ -35,6 +35,14 @@ at once instead of refusing it.
 **M4, selectors.** A selector matches the labels the controller wrote into an
 agent's spawn event, never what the agent says about itself.
 
+**Lanes with templates.** A spec that names ``agents`` is of a swarm one agent
+leads (:mod:`axor_core.kernel.composition`): its lanes say whom that agent may
+start, as what, where and for how many tokens. To the controller such a swarm
+is one slot, the lead's (lane ``lead``); whoever keeps the lead's tree admits
+the rest. The same commands narrow it: ``scale_down`` (agents, spawns_total;
+of a lane share, min, hosts, paths) and ``throttle`` (run_tokens; of a lane
+tokens).
+
 This module only computes. Signatures are checked by ``org.chain_valid``
 before anything here is called.
 """
@@ -46,6 +54,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
+from axor_core.kernel import composition as comp
 from axor_core.kernel.org import NARROWING_ACTIONS, Refusal
 
 # what a selector may name: the labels written at spawn (M4)
@@ -54,6 +63,9 @@ SELECTOR_KEYS = frozenset({"lane", "cohort", "template", "host", "slot", "varian
 _NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _SPEC_KEYS = frozenset({"swarm", "lanes", "template", "pools", "budgets",
                         "lifetime", "variants", "peers", "egress"})
+_SPEC_KEYS |= comp.KEYS
+LEAD = "lead"                   # the one slot of a swarm that an agent leads, and its template
+_LED = {"id": LEAD, "version": "1"}
 _TOKENS = ("tokens_total", "tokens_per_hour")
 _DOLLARS = ("usd_total", "usd_per_hour")
 MAX_TOKENS = 10**12
@@ -100,6 +112,8 @@ class SwarmSpec:
     peers: Mapping[str, Mapping] = field(default_factory=dict)
     # PG2: the hosts its agents may reach beyond the forge (their sandbox's network)
     egress: tuple[str, ...] = ()
+    # whom the agent that leads may start; None: nobody leads, the lanes are slots
+    composition: comp.Composition | None = None
 
 
 @dataclass
@@ -127,6 +141,8 @@ class Effective:
     recycle: list[tuple[dict[str, str], int]] = field(default_factory=list)
     applied: list[str] = field(default_factory=list)   # command doc ids, in order
     capped: list[str] = field(default_factory=list)    # what the org ceiling took (O2)
+    composition: comp.Composition | None = None        # as the commands left it
+    lane_held: dict[str, set[str]] = field(default_factory=dict)       # its lanes: pause, drain, stop, quarantine
 
 
 def _int(value: object, name: str, top: int) -> int:
@@ -252,6 +268,8 @@ def parse_spec(body: Mapping, seq: int) -> SwarmSpec | Refusal:
     """A spec to be signed as a :class:`SwarmSpec`. Unknown keys, ill-typed
     values or names, and limits nothing enforces are refused, never guessed."""
     why = not_enforced(body)
+    if not why and isinstance(body, Mapping) and isinstance(body.get("template"), Mapping) and body["template"].get("id") == LEAD:
+        why = "a swarm that an agent leads names agents, run_tokens, lead, templates and its lanes"
     return Refusal(f"not a swarm spec: {why}") if why else _parse(body, seq)
 
 
@@ -265,6 +283,13 @@ def _parse(body: Mapping, seq: int) -> SwarmSpec | Refusal:
         swarm = str(body.get("swarm", ""))
         if not _NAME.match(swarm):
             raise ValueError("swarm is a name")
+        composition = None
+        if comp.KEYS & set(body) - {"lanes"}:
+            composition = comp.parse(body, lambda name, what: _variants({"default": what})["default"])
+            if odd := {"variants", "template", "lifetime", "budgets"} & set(body):
+                raise ValueError(f"a swarm that an agent leads is said in its lanes and templates, not in {sorted(odd)}")
+            body = {**body, "lanes": {LEAD: {"replicas": 1}}, "template": _LED, "pools": body.get("pools") or ["laptop"],
+                    "variants": {"default": composition.templates[composition.lead]}}
         raw_lanes = body.get("lanes")
         if not isinstance(raw_lanes, Mapping) or not 0 < len(raw_lanes) <= MAX_LANES:
             raise ValueError(f"lanes is a map of 1 to {MAX_LANES} lanes")
@@ -320,14 +345,14 @@ def _parse(body: Mapping, seq: int) -> SwarmSpec | Refusal:
             usd_per_hour=_num(budgets.get("usd_per_hour", 0), "usd_per_hour"),
             lifetime={k: _int(v, f"lifetime {k}", 10**9) for k, v in lifetime.items()},
             **{k: _int(budgets.get(k, 0), k, MAX_TOKENS) for k in _TOKENS}, variants=variants,
-            peers=_peers(body.get("peers"), lanes), egress=_egress(body.get("egress", [])))
+            peers=_peers(body.get("peers"), lanes), egress=_egress(body.get("egress", [])), composition=composition)
     except (ValueError, TypeError) as exc:
         return Refusal(f"not a swarm spec: {exc}")
 
 
 def effective(spec: SwarmSpec) -> Effective:
     """A spec version as it stands before any command."""
-    return Effective(spec=spec, usd_per_hour=spec.usd_per_hour,
+    return Effective(spec=spec, usd_per_hour=spec.usd_per_hour, composition=spec.composition,
                      tokens_per_hour=spec.tokens_per_hour, lanes={
         name: LaneState(replicas=dict(lane.replicas), open_prs=lane.open_prs,
                         open_prs_per_agent=lane.open_prs_per_agent)
@@ -408,6 +433,8 @@ def cap(eff: Effective, ceiling: Ceiling | None) -> Effective:
                                       f"{what.get(key) or 'undeclared'} is not allowed")
                     state.replicas[variant] = 0
                     break
+    if out.composition is not None:
+        _cap_composition(out, ceiling)
     left = ceiling.max_replicas_total
     for name in sorted(out.lanes):
         state = out.lanes[name]
@@ -437,8 +464,24 @@ def cap(eff: Effective, ceiling: Ceiling | None) -> Effective:
     return out
 
 
+def _cap_composition(out: Effective, ceiling: Ceiling) -> None:
+    """The same caps over the agents a lead starts: as many in all and in a
+    lane, only in lanes whose template is allowed, for so many tokens."""
+    c = out.composition
+    shut = {n: why for n, r in sorted(c.lanes.items()) if (why := next((
+        f"{key} {c.templates[r.template].get(key) or 'undeclared'} is not allowed" for key, allowed in (
+            ("runtime", ceiling.runtimes), ("provider", ceiling.providers), ("account_class", ceiling.account_classes))
+        if allowed is not None and c.templates[r.template].get(key) not in allowed), ""))}
+    new = comp.under(c, agents=ceiling.max_replicas_total, per_lane=ceiling.max_replicas_per_lane, tokens=ceiling.tokens_total, shut=shut)
+    was, now = comp.lane_caps(c), comp.lane_caps(new)
+    out.capped += [f"{n}: {why}" for n, why in shut.items()]
+    out.capped += [f"{n}: {was[n]} → {now[n]} agents" for n in sorted(c.lanes) if n not in shut and now[n] < was[n]]
+    out.capped += [f"{what} {a} → {b}" for what, a, b in (("agents", c.agents, new.agents), ("run_tokens", c.run_tokens, new.run_tokens)) if b < a]
+    out.composition = new
+
+
 def _copy(eff: Effective) -> Effective:
-    return dataclasses.replace(eff, lanes={
+    return dataclasses.replace(eff, lane_held={k: set(v) for k, v in eff.lane_held.items()}, lanes={
         k: dataclasses.replace(v, replicas=dict(v.replicas), held=set(v.held))
         for k, v in eff.lanes.items()})
 
@@ -485,11 +528,17 @@ def apply_command(eff: Effective, command: Mapping) -> Effective | Refusal:
         out = dataclasses.replace(_copy(eff), held=list(eff.held), recycle=list(eff.recycle),
                                   applied=[*eff.applied, doc])
         lane = sel.get("lane")
+        if out.composition is not None and lane in out.composition.lanes:
+            return _command_lane(out, str(action), sel, lane, params)
         if lane is not None and lane not in out.lanes:
             raise ValueError(f"no lane {lane!r}")
         lanes = [out.lanes[lane]] if lane else list(out.lanes.values())
         lane_wide = set(sel) <= {"lane"}
-        if action == "scale_down":
+        if out.composition is not None and action in ("scale_down", "throttle") and "tokens_per_hour" not in params:
+            if sel:
+                raise ValueError("agents, starts and tokens are lowered for the whole swarm, or for one lane")
+            out.composition = comp.narrow(out.composition, None, _of(action, params, None))
+        elif action == "scale_down":
             if not lane_wide:
                 raise ValueError("scale_down selects lanes (a cohort shrinks by its lane's "
                                  "variant)")
@@ -545,6 +594,31 @@ def apply_command(eff: Effective, command: Mapping) -> Effective | Refusal:
         return out
     except (ValueError, TypeError) as exc:
         return Refusal(f"the command does not narrow: {exc}")
+
+
+_LOWERED = {("scale_down", False): {"agents", "spawns_total"}, ("scale_down", True): {"share", "min", "hosts", "paths"},
+            ("throttle", False): {"run_tokens"}, ("throttle", True): {"tokens"}}
+
+
+def _of(action: str, params: Mapping, lane: str | None) -> Mapping:
+    """The params, when they are the ones this action lowers."""
+    may = _LOWERED[action, lane is not None]
+    if not params or set(params) - may:
+        raise ValueError(f"{action} of {'a lane' if lane else 'the whole swarm'} lowers {', '.join(sorted(may))}")
+    return params
+
+
+def _command_lane(out: Effective, action: str, sel: Mapping, lane: str, params: Mapping) -> Effective:
+    """A command on one of the lanes the lead starts agents in."""
+    if set(sel) != {"lane"}:
+        raise ValueError(f"a command on lane {lane} selects the whole lane")
+    if action in ("scale_down", "throttle"):
+        out.composition = comp.narrow(out.composition, lane, _of(action, params, lane))
+    elif action in ("pause", "drain", "stop", "quarantine"):
+        out.lane_held.setdefault(lane, set()).add(action)
+    else:
+        raise ValueError(f"{action} is not for a lane whose agents a lead starts")
+    return out
 
 
 def holds(eff: Effective, labels: Mapping[str, str]) -> set[str]:
