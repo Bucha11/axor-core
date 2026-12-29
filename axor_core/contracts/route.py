@@ -16,9 +16,15 @@ shows (C2: a gate runner's signed result), never on a node's report.
   ``outputs``       what this gate brings into being (a regression test, a new
                     file): the node names it when it reports, the world
                     predicate checks it, and later gates refer to it.
+  ``goal``          what must be so there, in words, for who works towards it;
+                    "" for none.
   ``context``       questions for the expectation probe (C3), each with the
                     answer its owner expects. Held out: the gate's author is
-                    asked after its work, and never shown them before.
+                    asked after its work, and never shown them before. A
+                    question may say how it is answered (``schema``: yesno,
+                    number, path, or enum of its ``choices``: never free
+                    text) and that two readers of the task agree on its
+                    answer (``sure``): a wrong answer to it holds the work.
   ``budget_calls``  the leg's tool-call budget; 0 = the run's.
   ``max_attempts``  how many of its heads may be refused before the leg waits for
                     its owner (a new version starts the count again).
@@ -43,6 +49,7 @@ APPROVAL = "approved_by"
 # a reference to a bound value: {gate.output}; "sha" is every gate's commit
 REF = re.compile(r"\{([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\}")
 _ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+SCHEMAS = ("", "yesno", "number", "path", "enum")     # "": as it was written, before schemas
 
 
 @dataclass(frozen=True, eq=False)
@@ -86,6 +93,9 @@ class OutputSpec:
 class Ask:
     question: str
     answer: str
+    schema: str = ""
+    choices: tuple[str, ...] = ()
+    sure: bool = False
 
     def __post_init__(self) -> None:
         if not self.question.strip() or not self.answer.strip() or \
@@ -93,6 +103,16 @@ class Ask:
                 not (self.question + self.answer).isprintable():
             raise ValueError("a question and its expected answer are one line each, "
                              "1 to 500 characters")
+        if self.schema not in SCHEMAS:
+            raise ValueError(f"a question is answered as one of {SCHEMAS[1:]}, never free text")
+        if (self.schema == "enum") != bool(self.choices):
+            raise ValueError("an enum question, and only one, names its choices")
+        if len(self.choices) > 20 or any(not c.strip() or len(c) > 100 or not c.isprintable()
+                                         for c in self.choices) \
+                or len(set(self.choices)) != len(self.choices):
+            raise ValueError("up to 20 choices, each once, one line of 1 to 100 characters")
+        if self.choices and self.answer not in self.choices:
+            raise ValueError("the expected answer of an enum question is one of its choices")
 
 
 @dataclass(frozen=True, eq=False)
@@ -104,10 +124,13 @@ class Gate:
     context: tuple[Ask, ...] = ()
     budget_calls: int = 0
     max_attempts: int = 5
+    goal: str = ""
 
     def __post_init__(self) -> None:
         if not _ID.fullmatch(self.id):
             raise ValueError(f"gate id {self.id!r}: [A-Za-z0-9_-], at most 64")
+        if len(self.goal) > 500 or not self.goal.isprintable():
+            raise ValueError(f"gate {self.id}: its goal is one line, at most 500 characters")
         if not self.world:
             raise ValueError(f"gate {self.id}: a gate needs a world predicate")
         if self.budget_calls < 0 or self.max_attempts < 1:
@@ -177,11 +200,14 @@ class Route:
                      outputs=tuple(OutputSpec(_is(o["name"], str), _is(o.get("kind", "path"), str))
                                    for o in _is(g.get("outputs", []), list)
                                    if _keys(o, _OUT_KEYS)),
-                     context=tuple(Ask(_is(q["q"], str), _is(q["a"], str))
+                     context=tuple(Ask(_is(q["q"], str), _is(q["a"], str), _is(q.get("schema", ""), str),
+                                       tuple(_is(c, str) for c in _is(q.get("choices", []), list)),
+                                       _is(q.get("sure", False), bool))
                                    for q in _is(g.get("context", []), list)
                                    if _keys(q, _ASK_KEYS)),
                      budget_calls=_i(g.get("budget_calls", 0)),
-                     max_attempts=_i(g.get("max_attempts", 5)))
+                     max_attempts=_i(g.get("max_attempts", 5)),
+                     goal=_is(g.get("goal", ""), str))
                 for g in _is(body["gates"], list) if _keys(g, _GATE_KEYS)))
         except (KeyError, TypeError, AttributeError) as exc:
             raise ValueError(f"not a route: {type(exc).__name__} {exc}") from None
@@ -213,15 +239,19 @@ def _keys(m: Mapping, allowed: frozenset[str]) -> Mapping:
 
 _ROUTE_KEYS = frozenset({"route_id", "version", "gates"})
 _GATE_KEYS = frozenset({"id", "after", "world", "outputs", "context", "budget_calls",
-                        "max_attempts"})
+                        "max_attempts", "goal"})
 _PRED_KEYS = frozenset({"kind", "args"})
 _OUT_KEYS = frozenset({"name", "kind"})
-_ASK_KEYS = frozenset({"q", "a"})
+_ASK_KEYS = frozenset({"q", "a", "schema", "choices", "sure"})
 
 
 def _gate_body(g: Gate) -> dict:
+    # what is not set is not written: a route signed before these were has the hash it had
     return {"id": g.id, "after": list(g.after),
             "world": [{"kind": p.kind, "args": dict(p.args)} for p in g.world],
             "outputs": [{"name": o.name, "kind": o.kind} for o in g.outputs],
             "budget_calls": g.budget_calls, "max_attempts": g.max_attempts,
-            "context": [{"q": c.question, "a": c.answer} for c in g.context]}
+            "context": [{"q": c.question, "a": c.answer, **({"schema": c.schema} if c.schema else {}),
+                         **({"choices": list(c.choices)} if c.choices else {}),
+                         **({"sure": True} if c.sure else {})} for c in g.context],
+            **({"goal": g.goal} if g.goal else {})}

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.13.17 — 2026-12-29
+
+### Added
+
+- **A route's checkpoints say what they are for and how their questions are answered** (`contracts/route.py`). A gate has a `goal` (one line, at most 500 characters). A question (`Ask`) says how it is answered: `yesno`, `number`, `path` or `enum`, with its `choices` for `enum` (at most 20, each once, the expected answer among them). `sure` marks a question another reader answered alike: a wrong answer to it holds the work. A route without them hashes as before, so a route pinned by an older version is the same route.
+
 ## 0.13.16 — 2026-12-28
 
 ### Added
